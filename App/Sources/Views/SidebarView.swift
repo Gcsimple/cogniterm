@@ -60,7 +60,7 @@ struct SidebarView: View {
                     .buttonStyle(.plain)
                     .disabled(sidecar.sessionID == nil)
                     .help(sidecar.sessionID == nil
-                          ? "连接 sidecar 后才能创建会话"
+                          ? "连接 agent 后才能创建会话"
                           : "忘掉当前上下文，在同一连接上重开一个会话（不断线）")
                 }
 
@@ -214,7 +214,7 @@ struct SidebarView: View {
                     await sidecar.start()
                 }
             } label: {
-                Label("按当前工作区重建 sidecar", systemImage: "arrow.triangle.2.circlepath")
+                Label("按当前工作区重新连接 agent", systemImage: "arrow.triangle.2.circlepath")
             }
             .disabled(sidecar.status == .starting)
             .help("工作区是启动参数（WORKSPACE_ROOT + 内层沙箱 cwd），改完必须重建才生效")
@@ -441,7 +441,7 @@ struct SidebarView: View {
                 let state = try await sidecar.replayState(for: summary)
                 previewTarget = SessionPreview(summary: summary, state: state)
             } catch {
-                previewError = "\(summary.displayTitle)：\(error.localizedDescription)"
+                previewError = "「\(summary.displayTitle)」打开失败：\(error.localizedDescription)。可以再试一次，或换一条会话。"
             }
         }
     }
@@ -480,7 +480,7 @@ struct SidebarView: View {
             previewError = nil
             reloadRecent()
         } catch {
-            previewError = "删除失败：\(error.localizedDescription)"
+            previewError = "删除失败：\(error.localizedDescription)。可能仍有程序占用这个文件，关掉后重试。"
         }
     }
 
@@ -566,7 +566,7 @@ struct SidebarView: View {
     private var sessionConfigPanel: some View {
         VStack(alignment: .leading, spacing: 10) {
             if sidecar.configOptions.isEmpty {
-                Text(sidecar.sessionID == nil ? "连接后显示" : "服务端未广告可配置项")
+                Text(sidecar.sessionID == nil ? "连接后显示" : "当前 agent 没有可切换的选项")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             } else {
@@ -575,7 +575,7 @@ struct SidebarView: View {
                         Task { await sidecar.setConfigOption(id: option.id, value: value) }
                     }
                 }
-                Text("经 ACP session/set_config_option 实时生效（后续轮次），不需要重连。"
+                Text("切换实时生效（只影响后续轮次），不需要重连。"
                      + "设置页的「默认模型」是启动缺省值，二者互不覆盖。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -808,9 +808,9 @@ struct SessionPreviewSheet: View {
     }
 
     private var continueHint: String {
-        if sidecar.status != .ready { return "sidecar 未连接时无法接续" }
+        if sidecar.status != .ready { return "agent 未连接时无法接续；先重新连接再试" }
         if !sidecar.canResume(target.summary) {
-            return "这条会话属于另一个工作区（\(target.summary.cwd ?? "未知")），dsh 会拒绝 resume；可以看、可以复制、可以删"
+            return "这条会话属于另一个工作区（\(target.summary.cwd ?? "未知")），无法在这里继续；可以看、可以复制、可以删"
         }
         return "接续这条会话继续聊（不会重放上面的内容）"
     }
@@ -927,7 +927,7 @@ struct RecentSessionsSheet: View {
                     .padding(.bottom, 6)
             }
 
-            Text("标题来自 dsh 本地写的首条用户消息；空会话默认隐藏。点一条先看轨迹，再决定要不要在该上下文继续——跨工作区的会话看得到、删得掉，但 resume 会被 dsh 拒绝。")
+            Text("标题来自会话里你的第一句话；空会话默认隐藏。点一条先看轨迹，再决定要不要在该上下文继续——跨工作区的会话看得到、删得掉，但无法在这里继续。")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .padding(.horizontal, 16)
@@ -960,7 +960,7 @@ struct RecentSessionsSheet: View {
             deleteError = nil
             reload()
         } catch {
-            deleteError = "删除失败：\(error.localizedDescription)"
+            deleteError = "删除失败：\(error.localizedDescription)。可能仍有程序占用这个文件，关掉后重试。"
         }
     }
 

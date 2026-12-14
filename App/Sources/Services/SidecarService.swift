@@ -283,7 +283,7 @@ final class SidecarService: ObservableObject {
         do {
             try keychain.save(trimmed)
         } catch {
-            status = .failed("Keychain 写入失败：\(error)")
+            status = .failed("无法保存 API Key：\(error)")
             return false
         }
         // 重新打开引导改 Key 时旧连接还在：先停再起，否则 start() 的 isBusy 会直接返回，
@@ -375,6 +375,7 @@ final class SidecarService: ObservableObject {
             diagnostics.append("[launcher] 外层沙箱 profile：\(name)（沙箱模式 \(settings.sandboxMode.rawValue)）")
             return url
         }
+        diagnostics.append("[launcher] 缺少外层沙箱 profile：\(name)")
         struct ProfileMissing: Error {}
         throw ProfileMissing()
     }
@@ -443,7 +444,7 @@ final class SidecarService: ObservableObject {
         do {
             profile = try requireSandboxProfile()
         } catch {
-            status = .failed("缺少 sidecar.sb 沙箱描述文件，已拒绝在无外层沙箱情况下启动")
+            status = .failed("安全沙箱配置文件缺失，已停止启动")
             return
         }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -480,7 +481,7 @@ final class SidecarService: ObservableObject {
         do {
             corePatch = try requireCorePatch()
         } catch {
-            status = .failed("缺少内置的 cogniterm-core.patch.yml，已拒绝以未收编的 dsh 默认 profile 启动")
+            status = .failed("内置 agent 配置文件缺失，已停止启动")
             return
         }
         // 顺序有意义：--patch 按出现顺序叠加，后者覆盖前者。
@@ -571,7 +572,7 @@ final class SidecarService: ObservableObject {
         supervisor.onStateChange = { [weak self] state in
             Task { @MainActor in
                 if state == .failed {
-                    self?.status = .failed("sidecar 连续崩溃，已停止重试")
+                    self?.status = .failed("agent 后台进程反复退出，已停止重试")
                 }
             }
         }
@@ -593,8 +594,94 @@ final class SidecarService: ObservableObject {
             self.client = startedClient
             try await handshake(startedClient)
         } catch {
-            status = .failed("\(error)")
+            status = .failed("agent 启动失败：\(error)")
         }
+    }
+
+    /// 连接失败时给用户看的「原因」与「下一步」。
+    ///
+    /// 失败原因里带着路径、包名、错误串，直接甩给用户等于让他读日志。这里把它
+    /// 归纳成两句话：**发生了什么** + **可以做什么**。原始信息不丢，走「复制诊断」。
+    struct FailureGuidance: Equatable {
+        /// 一句话说清发生了什么（不含内部术语）。
+        var reason: String
+        /// 下一步动作建议（用户能执行的动作）。
+        var nextStep: String
+    }
+
+    var failureGuidance: FailureGuidance? {
+        guard case .failed(let detail) = status else { return nil }
+        return Self.guidance(for: detail)
+    }
+
+    /// 纯函数：把失败详情翻成用户语言。可测、无副作用。
+    nonisolated static func guidance(for detail: String) -> FailureGuidance {
+        // 按「用户下一步该怎么办」分类，而不是按错误来源分类。
+        if detail.contains("Key") || detail.contains("API Key") || detail.contains("凭据") {
+            return FailureGuidance(
+                reason: "模型凭据不可用。",
+                nextStep: "打开配置引导，重新填写或测试你的模型连接。"
+            )
+        }
+        if detail.contains("沙箱") || detail.contains("配置文件缺失") {
+            return FailureGuidance(
+                reason: "App 的内置配置文件缺失，安全隔离无法建立。",
+                nextStep: "重新安装完整版本的 CogniTerm；复制诊断可查看缺失的文件名。"
+            )
+        }
+        if detail.contains("运行环境缺失") || detail.contains("内置") {
+            return FailureGuidance(
+                reason: "App 内置的运行文件不完整。",
+                nextStep: "重新安装完整版本的 CogniTerm，或复制诊断信息反馈问题。"
+            )
+        }
+        if detail.contains("反复退出") || detail.contains("崩溃") {
+            return FailureGuidance(
+                reason: "agent 后台进程启动后立刻退出，已停止自动重试。",
+                nextStep: "点「重试连接」；若仍然失败，复制诊断信息一起反馈。"
+            )
+        }
+        if detail.contains("超时") || detail.contains("timeout") {
+            return FailureGuidance(
+                reason: "连接 agent 超时。",
+                nextStep: "确认网络可用后点「重试连接」。"
+            )
+        }
+        return FailureGuidance(
+            reason: detail.isEmpty ? "连接 agent 失败。" : detail,
+            nextStep: "点「重试连接」；若仍然失败，复制诊断信息一起反馈。"
+        )
+    }
+
+    /// 「复制诊断」的内容：足够定位问题，又不含凭据。
+    ///
+    /// 明确不含 Keychain 里的 Key、环境变量值（代理那几条在 diagnostics 里
+    /// 只记变量名与来源，不含其它密钥）。
+    func diagnosticsReport() -> String {
+        var lines: [String] = []
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "未知"
+        lines.append("CogniTerm \(version) (\(build))")
+        lines.append("状态：\(status.label)")
+        lines.append("工作区：\(workspaceRoot.path)")
+        lines.append("演示模式：\(isDemoMode ? "是" : "否")")
+        if isOnboardingDeferred { lines.append("引导：已选择稍后设置") }
+        lines.append("诊断：")
+        if diagnostics.isEmpty {
+            lines.append("（无）")
+        } else {
+            lines.append(contentsOf: diagnostics)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// 重试连接：失败态下的唯一动作，等价于 stop + start（必要时先补齐引导）。
+    func retryConnection() async {
+        if case .needsKey = status {
+            needsOnboarding = true
+            return
+        }
+        await reconnect()
     }
 
     // MARK: - 演示模式
@@ -618,7 +705,7 @@ final class SidecarService: ObservableObject {
             isDemoMode = true
         } catch {
             isDemoMode = false
-            status = .failed("演示对端启动失败：\(error)")
+            status = .failed("演示模式启动失败：\(error)")
         }
     }
 
@@ -676,7 +763,7 @@ final class SidecarService: ObservableObject {
                 "会话\(option?.label ?? id)已切换为 \(applied?.currentLabel ?? value)（对后续轮次生效）")
         } catch {
             diagnostics.append("[set_config_option] id=\(id) value=\(value) → \(error)")
-            conversation?.appendSystem("切换 \(option?.label ?? id) 失败：\(error)")
+            conversation?.appendSystem("切换 \(option?.label ?? id) 失败：\(error)。可以换个选项，或重新连接后再试。")
         }
     }
 
@@ -691,7 +778,7 @@ final class SidecarService: ObservableObject {
     /// 重握手、重播种 profile），既慢又容易让人以为出了故障。
     func newSession() async {
         guard let client else {
-            conversation?.appendSystem("尚未连接 sidecar，无法创建会话")
+            conversation?.appendSystem("尚未连接 agent，无法创建会话。请先重新连接。")
             return
         }
         do {
@@ -705,7 +792,37 @@ final class SidecarService: ObservableObject {
             conversation?.appendSystem("已开始新会话（工作区 \(workspaceRoot.path)）")
         } catch {
             diagnostics.append("[newSession] \(error)")
-            conversation?.appendSystem("创建会话失败：\(error)")
+            conversation?.appendSystem("创建会话失败：\(error)。请重新连接后再试。")
+        }
+    }
+
+    /// 统一发送入口：把一条用户消息落进对话流并交给 agent。
+    ///
+    /// Composer 与空会话示例任务共用这一条路径，避免两处各写一份
+    /// 「appendUser → setWorking → prompt → handlePromptResult」而慢慢分叉。
+    /// 返回是否真的发出了请求（未连接 / 空文本时为 false）。
+    @discardableResult
+    func sendPrompt(_ text: String) async -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        guard let client, let sessionID, case .ready = status else {
+            conversation?.appendSystem("agent 还没连接，消息没有发出。请先完成配置或重新连接。")
+            return false
+        }
+        conversation?.appendUser(trimmed)
+        conversation?.setWorking(true)
+        do {
+            if let result = try await client.prompt(sessionId: sessionID, text: trimmed) {
+                conversation?.handlePromptResult(result)
+            } else {
+                conversation?.setWorking(false)
+            }
+            return true
+        } catch {
+            diagnostics.append("[prompt] \(error)")
+            conversation?.appendSystem("发送失败：\(error)。可以重试；若一直失败，请重新连接或检查模型配置。")
+            conversation?.setWorking(false)
+            return false
         }
     }
 
@@ -772,7 +889,7 @@ final class SidecarService: ObservableObject {
             conversation?.appendSystem("已在该会话的上下文里继续：\(summary.displayTitle)")
         } catch {
             diagnostics.append("[resume] \(error)")
-            conversation?.appendSystem("恢复会话失败：\(error)")
+            conversation?.appendSystem("恢复会话失败：\(error)。请重新连接后再试，或换一条会话。")
         }
     }
 
@@ -811,7 +928,9 @@ final class SidecarService: ObservableObject {
         }()
 
         await MainActor.run {
-            self.serverInfo = "\(result.serverInfo.name) \(result.serverInfo.version) · ACP v\(result.protocolVersion)"
+            // 协议版本属于诊断信息，不进入用户可见的状态行。
+            self.diagnostics.append("[acp] 协议版本 v\(result.protocolVersion)")
+            self.serverInfo = "agent \(result.serverInfo.name) \(result.serverInfo.version)"
             self.sessionID = sid
             self.status = .ready
         }

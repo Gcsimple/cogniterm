@@ -57,6 +57,8 @@ struct MainSplitView: View {
     @State private var pendingTerminalCommand: String?
     /// 待审批队列是否展开（顶部总数可点开，保证新到的卡都能被看到）。
     @State private var showPendingApprovalList = false
+    /// 「复制诊断」按钮的短暂反馈（否则点完没有任何回应）。
+    @State private var diagnosticsCopied = false
 
     var body: some View {
         NavigationSplitView {
@@ -142,7 +144,7 @@ struct MainSplitView: View {
                             conversation.setWorking(false)
                         }
                     } catch {
-                        conversation.appendSystem("prompt 失败：\(error)")
+                        conversation.appendSystem("发送失败：\(error)。可以重试；若仍失败请重新连接。")
                         conversation.setWorking(false)
                     }
                 }
@@ -281,9 +283,12 @@ struct MainSplitView: View {
             VStack(spacing: 0) {
                 demoModeBanner
                 setupNeededBanner
+                sidecarFailureBanner
                 cwdDivergenceBar
                 TrajectoryView(conversation: conversation,
-                               onRunCommand: runCommandFromMessage)
+                               onRunCommand: runCommandFromMessage,
+                               onExampleTask: sendExampleTask,
+                               canSendExample: canSendExample)
                 // 两条审批通道（ACP 工具权限 / MCP 终端命令）共用一条队列：
                 // 顶部显示总数，下面只呈现队首；处理完自动露出下一条。
                 if conversation.pendingApprovalCount > 0 {
@@ -416,6 +421,72 @@ struct MainSplitView: View {
             .padding(.vertical, 6)
             .background(Color.yellow.opacity(0.12))
         }
+    }
+
+    /// 连接失败时的主区域错误条：**原因 + 重试 + 复制诊断**。
+    ///
+    /// 旧实现只有侧栏状态点变色，用户看到的是「怎么不动了」；失败详情又埋在
+    /// 进阶弹层的诊断里。这里把结论、下一步动作和可反馈的原始信息放到同一处。
+    @ViewBuilder
+    private var sidecarFailureBanner: some View {
+        if let guidance = sidecar.failureGuidance {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(guidance.reason)
+                        .font(.caption.weight(.semibold))
+                    Text(guidance.nextStep)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Button(diagnosticsCopied ? "已复制" : "复制诊断") {
+                    copyDiagnostics()
+                }
+                .controlSize(.small)
+                Button("重试连接") {
+                    Task { await sidecar.retryConnection() }
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color.red.opacity(0.10))
+        }
+    }
+
+    /// 复制诊断：报告内容由 SidecarService 生成（版本 / 状态 / 工作区 / 诊断行）。
+    private func copyDiagnostics() {
+        let text = sidecar.diagnosticsReport()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        diagnosticsCopied = true
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            diagnosticsCopied = false
+        }
+    }
+
+    /// 空会话示例任务能不能点：真实发送要求连接就绪且当前没有轮次在跑。
+    private var canSendExample: Bool {
+        sidecar.status == .ready && !conversation.isWorking
+    }
+
+    /// 示例任务走与 Composer 完全相同的发送路径，产生一次真实 prompt。
+    private func sendExampleTask(_ prompt: String) {
+        guard canSendExample else {
+            conversation.appendSystem(
+                sidecar.status == .ready
+                    ? "agent 正在处理上一条消息，等它结束后再试这个示例。"
+                    : "agent 还没连接，示例没有发出。请先完成配置或点「重试连接」。"
+            )
+            return
+        }
+        Task { await sidecar.sendPrompt(prompt) }
     }
 
     /// 统一待审批队列的计数条。
@@ -745,7 +816,7 @@ struct MainSplitView: View {
     /// 措辞保持中立（不强调"没有让你直接执行"），两条路都说得通。
     private func feedTerminalOutputBackToAgent(command: String, output: String) {
         guard let sessionID = sidecar.sessionID, case .ready = sidecar.status else {
-            conversation.appendSystem("sidecar 未就绪，终端输出未回喂（命令已在终端执行）")
+            conversation.appendSystem("agent 未连接，终端输出没有回传给 agent（命令已在终端执行）。可以重新连接后再问。")
             return
         }
         let prompt = """
@@ -768,7 +839,7 @@ struct MainSplitView: View {
                     conversation.setWorking(false)
                 }
             } catch {
-                conversation.appendSystem("回喂失败：\(error)")
+                conversation.appendSystem("终端输出回传失败：\(error)。命令已经执行完，可以重新连接后再问。")
                 conversation.setWorking(false)
             }
         }

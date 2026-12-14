@@ -6,12 +6,16 @@ struct TrajectoryView: View {
     /// 代码块「运行」的出口。**由上层注入**：只有它同时握有终端会话、
     /// 输出捕获与「把输出回喂成一次 prompt」这三件事（见 MainSplitView）。
     var onRunCommand: (String) -> Void = { _ in }
+    /// 空会话示例任务的出口：点击后发送一条真实 prompt（同样由 MainSplitView 注入）。
+    var onExampleTask: (String) -> Void = { _ in }
+    /// 示例任务是否可点：未连接或 agent 正在跑时置灰，避免点了没反应。
+    var canSendExample: Bool = true
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
-                    if conversation.rows.isEmpty {
+                    if isBlankConversation {
                         emptyState
                     }
                     ForEach(conversation.rows) { row in
@@ -23,7 +27,7 @@ struct TrajectoryView: View {
                     if conversation.isWorking {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
-                            Text("sidecar 处理中…").font(.caption).foregroundStyle(.secondary)
+                            Text("agent 处理中…").font(.caption).foregroundStyle(.secondary)
                         }
                         .id("working-indicator")
                     }
@@ -44,21 +48,104 @@ struct TrajectoryView: View {
         .background(Color(nsColor: .textBackgroundColor))
     }
 
+    /// 空对话：没有任何用户 / 助手 / 工具行（允许只有「已开始新会话」这类系统提示）。
+    /// 用系统行判断会把「新建会话」也排除掉，示例就只在首启出现一次。
+    private var isBlankConversation: Bool {
+        !conversation.rows.contains { $0.kind != .system }
+    }
+
+    /// 空会话：三条一键示例，点击即发送真实 prompt。
+    ///
+    /// 新生最贵的一步是「不知道能问什么」。示例不是装饰性占位文案——它们走
+    /// 与 Composer 相同的发送路径，点下去 agent 就真的开始干活。
     private var emptyState: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 12) {
             Image(systemName: "terminal")
                 .font(.system(size: 28))
                 .foregroundStyle(.secondary)
-            Text("开始一个会话")
-                .font(.headline)
-            Text("在下方输入指令；sidecar 每次需要授权时都会在这里弹出审批卡。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+            VStack(spacing: 3) {
+                Text("开始一个会话")
+                    .font(.headline)
+                Text("在下方输入指令；agent 需要授权时会在对话区弹出审批卡。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            VStack(spacing: 6) {
+                ForEach(Self.examples) { example in
+                    Button {
+                        onExampleTask(example.prompt)
+                    } label: {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: example.icon)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 1)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(example.title)
+                                    .font(.caption.weight(.medium))
+                                Text(example.detail)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color(nsColor: .controlBackgroundColor),
+                                    in: RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSendExample)
+                }
+            }
+            .frame(maxWidth: 360)
+            if !canSendExample {
+                Text("连接 agent 后即可点选示例，也可以直接在下方输入。")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
         }
         .frame(maxWidth: .infinity)
-        .padding(.top, 60)
+        .padding(.top, 48)
     }
+
+    /// 示例卡片。prompt 是真正发出去的内容，不受界面上短标题限制。
+    private struct ExampleTask: Identifiable {
+        let id: String
+        let icon: String
+        let title: String
+        let detail: String
+        let prompt: String
+    }
+
+    private static let examples: [ExampleTask] = [
+        ExampleTask(
+            id: "explain-tree",
+            icon: "folder",
+            title: "解释目录结构",
+            detail: "让 agent 先看工作区，讲清主要目录和入口文件",
+            prompt: "请先看一下当前工作区，解释目录结构和主要文件的用途，先说结论。"
+        ),
+        ExampleTask(
+            id: "run-tests",
+            icon: "checklist",
+            title: "跑测试并总结失败",
+            detail: "执行项目测试；有失败就说明原因与下一步",
+            prompt: "请运行这个项目的测试，如果有失败，总结失败原因并给出修复建议。"
+        ),
+        ExampleTask(
+            id: "terminal-error",
+            icon: "exclamationmark.bubble",
+            title: "把终端报错交给 agent",
+            detail: "带着终端里的报错来问，下一条附上原文即可",
+            prompt: "终端里的命令报错了，请帮我定位原因并给出修复步骤；需要更多信息就告诉我该看哪条输出。"
+        ),
+    ]
 }
 
 private struct RowView: View {

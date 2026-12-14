@@ -27,7 +27,7 @@ struct ModelEndpointsSection: View {
     var body: some View {
         Section {
             if store.endpoints.isEmpty {
-                Text("还没有自定义端点。添加后重连一次 sidecar，会话的模型选择器里就会多出这一组模型。")
+                Text("还没有自定义端点。添加后重连一次 agent，会话的模型选择器里就会多出这一组模型。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -52,7 +52,7 @@ struct ModelEndpointsSection: View {
             Text("模型端点（本地部署 / 自定义网关）")
         } footer: {
             VStack(alignment: .leading, spacing: 3) {
-                Text("支持任意 OpenAI 兼容端点（vLLM / SGLang / 内网网关）。端点改动需重连 sidecar；已经挂上的模型在会话内可直接切换，不必重启。")
+                Text("支持任意 OpenAI 兼容端点（vLLM / SGLang / 内网网关）。端点改动需重连 agent；已经挂上的模型在会话内可直接切换，不必重启。")
                 Text(ModelEndpointStore.defaultFileURL().path)
             }
             .font(.caption2)
@@ -152,7 +152,7 @@ struct ModelEndpointsSection: View {
                     try KeychainService(account: account).save(plainKey)
                     copy.apiKeyAccount = account
                 } catch {
-                    message = "Key 保存失败：\(error)"
+                    message = "Key 保存失败：\(error)。请检查系统钥匙串权限后重试。"
                     return
                 }
             }
@@ -181,7 +181,7 @@ struct ModelEndpointsSection: View {
                 ? "已保存，重连后生效"
                 : "已保存；\(blocked) 个端点未满足挂载条件（见橙色提示）"
         } catch {
-            message = "保存失败：\(error.localizedDescription)"
+            message = "保存失败：\(error.localizedDescription)。请检查填写内容后重试。"
         }
     }
 }
@@ -296,7 +296,7 @@ struct EndpointEditorView: View {
                 status = "拉到 \(ids.count) 个模型；填好上下文窗口后保存"
             }
         } catch {
-            status = "拉取失败：\(error.localizedDescription)"
+            status = "拉取失败：\(error.localizedDescription)。检查端点地址、Key 与网络后重试。"
         }
     }
 

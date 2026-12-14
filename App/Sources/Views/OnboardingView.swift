@@ -406,7 +406,7 @@ struct OnboardingView: View {
                 try KeychainService(account: account).save(plainKey)
                 saved.apiKeyAccount = account
             } catch {
-                errorMessage = "Key 保存失败：\(error)"
+                errorMessage = "Key 保存失败：\(error)。请检查系统钥匙串权限后重试。"
                 return
             }
         }
@@ -419,7 +419,7 @@ struct OnboardingView: View {
         do {
             try store.save()
         } catch {
-            errorMessage = "端点保存失败：\(error.localizedDescription)"
+            errorMessage = "端点保存失败：\(error.localizedDescription)。请检查填写内容后重试。"
             return
         }
 
@@ -451,7 +451,7 @@ struct OnboardingView: View {
             await sidecar.enterDemo()
             busy = false
             if case .failed(let reason) = sidecar.status {
-                errorMessage = "演示模式启动失败：\(reason)"
+                errorMessage = "演示模式启动失败：\(reason)。可以重试，或改为配置真实模型。"
             }
         }
     }
@@ -484,7 +484,7 @@ struct OnboardingView: View {
             }
         } catch {
             fetchedModels = []
-            customStatus = "测试失败：\(error.localizedDescription)"
+            customStatus = "测试失败：\(error.localizedDescription)。检查地址、Key 和网络后重试。"
         }
     }
 

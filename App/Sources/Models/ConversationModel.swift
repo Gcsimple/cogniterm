@@ -578,7 +578,7 @@ final class ConversationModel: ObservableObject {
         }
         if let error = result.stopError {
             rows.append(TranscriptRow(kind: .system,
-                                      text: "sidecar 错误：\(error.code ?? "") \(error.message ?? "")"))
+                                      text: "连接错误：\(error.code ?? "") \(error.message ?? "")。可以重新发送或重连后再试。"))
         }
     }
 

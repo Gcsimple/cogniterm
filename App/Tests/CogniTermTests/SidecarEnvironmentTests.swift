@@ -242,4 +242,38 @@ final class SidecarEnvironmentTests: XCTestCase {
                        + "本机 macOS 实测带过滤器的写法一条都不放行（等于禁网）。"
                        + "详见本测试与 scripts/probe-sandbox-network.sh 的说明")
     }
+
+    // MARK: - 失败文案（产品语言）
+
+    /// 主区域错误条只展示 `FailureGuidance`：原因不含内部术语，且下一步可执行。
+    ///
+    /// 这条测试守的是「用户看到的是人话」而不是「错误原文」——原文仍完整保留在
+    /// 复制诊断里，不丢信息。
+    func testFailureGuidanceUsesUserLanguageAndActionableNextStep() {
+        let details = [
+            "无法保存 API Key：errSecAuthFailed",
+            "安全沙箱配置文件缺失，已停止启动",
+            "内置 agent 配置文件缺失，已停止启动",
+            "agent 后台进程反复退出，已停止重试",
+            "agent 启动失败：The operation couldn’t be completed",
+        ]
+        let internalTerms = ["sidecar", "dsh", "MCP", "ACP", "JSONL", "seatbelt"]
+
+        for detail in details {
+            let guidance = SidecarService.guidance(for: detail)
+            XCTAssertFalse(guidance.nextStep.isEmpty, "每个失败都必须给下一步：\(detail)")
+            for term in internalTerms {
+                XCTAssertFalse(guidance.reason.localizedCaseInsensitiveContains(term),
+                               "原因里不能出现内部术语「\(term)」：\(guidance.reason)")
+                XCTAssertFalse(guidance.nextStep.localizedCaseInsensitiveContains(term),
+                               "下一步里不能出现内部术语「\(term)」：\(guidance.nextStep)")
+            }
+        }
+
+        // 具体归类：崩溃与技术细节分开说，但都要能被用户执行。
+        XCTAssertTrue(SidecarService.guidance(for: "agent 后台进程反复退出，已停止重试")
+            .nextStep.contains("重试"))
+        XCTAssertTrue(SidecarService.guidance(for: "无法保存 API Key：errSecAuthFailed")
+            .nextStep.contains("配置"))
+    }
 }

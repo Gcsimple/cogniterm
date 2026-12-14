@@ -96,7 +96,7 @@ struct SettingsView: View {
                         Text("规则（命中允许规则自动放行）").tag(PolicyMode.rules)
                         Text("闭关（一律拒绝）").tag(PolicyMode.closed)
                     }
-                    Picker("Sidecar 沙箱", selection: $sandboxMode) {
+                    Picker("沙箱隔离", selection: $sandboxMode) {
                         Text("只读").tag(SandboxMode.readOnly)
                         Text("工作区可写").tag(SandboxMode.workspaceWrite)
                         Text("关闭（不隔离，慎用）").tag(SandboxMode.off)
