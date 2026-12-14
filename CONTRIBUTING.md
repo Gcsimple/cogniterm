@@ -4,7 +4,8 @@ CogniTerm 是一个 macOS 原生终端：AI agent（`dsh`，独立进程 + ACP�
 共用同一个 PTY 执行平面，agent 提出的命令必须经 App 侧审批卡批准后才会注入用户可见、
 可接管的终端会话。
 
-欢迎提交 issue 与 pull request。开始改动前，请先读本文件与 [SECURITY.md](SECURITY.md)。
+欢迎提交 issue 与 pull request。开始改动前，请先读本文件与 [SECURITY.md](SECURITY.md)；
+参与讨论与提交请遵守 [行为准则](CODE_OF_CONDUCT.md)。
 
 ## 支持矩阵
 
@@ -151,8 +152,8 @@ dsh 侧对 MCP 工具**没有审批逻辑**，所以这里的门是唯一执行�
 
 ### 5. 其他
 
-- `Packages/SwiftTerm/Package.swift` 由 vendor 脚本生成，**不要手改**；本地改动记录在
-  `Packages/SwiftTerm/VENDOR.md`。
+- `Packages/SwiftTerm/Package.swift` 由 vendor 脚本生成，**不要手改**；升级走
+  `scripts/vendor-swiftterm.sh`，本地改动记录在 `Packages/SwiftTerm/VENDOR.md`。
 - 不要生成第二份同 bundle id 的 `CogniTerm.app`；构建产物必须唯一。
 - 不要把 `App/Resources/runtime/`、`dist/`、`.build/`、密钥或会话日志提交进仓库。
 

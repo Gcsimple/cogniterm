@@ -1,0 +1,32 @@
+# CODEOWNERS
+#
+# 默认所有改动都需要维护者 review；下面按目录重复列出，是为了让「为什么这些地方
+# 必须由维护者看」写在文件里，而不是只存在于口头约定。
+#
+# 生效条件：GitHub 只在目标分支开启 branch protection 并勾选
+# "Require review from Code Owners" 时才会强制。仓库设置改动不在本文件范围内。
+#
+# 语法与匹配顺序见 https://docs.github.com/repos/github/using-github/managing-code-review/about-code-owners
+
+# 默认所有者（兜底，未匹配到下面任何规则的文件）
+*                       @Gcsimple
+
+# 安全边界：改错了就是审批绕过或沙箱放宽，必须有可复现的验证证据
+/App/Resources/sandbox/                     @Gcsimple
+/App/Resources/patches/                     @Gcsimple
+/App/Sources/Services/TerminalMCPServer.swift @Gcsimple
+/Packages/PolicyEngine/                     @Gcsimple
+
+# 构建链与发布：唯一的构建入口，产物唯一性与签名/打包口径都在这里
+/scripts/                                   @Gcsimple
+/.github/                                   @Gcsimple
+
+# vendored 代码：只允许按 VENDOR.md 的步骤更新，不手改 Package.swift
+/Packages/SwiftTerm/                        @Gcsimple
+
+# 对外文档与站点门面：术语与支持范围要与实现一致
+/docs/                                      @Gcsimple
+/README.md                                  @Gcsimple
+/README.en.md                               @Gcsimple
+/CONTRIBUTING.md                            @Gcsimple
+/SECURITY.md                                @Gcsimple

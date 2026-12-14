@@ -78,7 +78,7 @@ fi
 # 3. Markdown 相对链接
 # ---------------------------------------------------------------------------
 echo "==> [3/5] Markdown 相对链接"
-LINK_DOCS=(README.md CONTRIBUTING.md SECURITY.md)
+LINK_DOCS=(README.md README.en.md CONTRIBUTING.md SECURITY.md CODE_OF_CONDUCT.md)
 for f in docs/*.md; do LINK_DOCS+=("$f"); done
 
 check_links() {

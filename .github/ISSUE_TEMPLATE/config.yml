@@ -1,0 +1,14 @@
+# issue 入口配置
+# 关掉空白 issue：有模板时强制走模板，环境与复现信息才收得齐。
+blank_issues_enabled: false
+
+contact_links:
+  - name: 安全漏洞（请勿公开提交）
+    url: https://github.com/Gcsimple/cogniterm/security/advisories/new
+    about: 审批绕过、沙箱逃逸、凭据泄露等请走私密漏洞报告，不要开公开 issue。
+  - name: 安装 / 构建 / 连接排错
+    url: https://github.com/Gcsimple/cogniterm/blob/main/docs/troubleshooting.md
+    about: Gatekeeper 拦截、Xcode 版本、模型端点、SSH 连接、审批与沙箱问题先看这里。
+  - name: 常见问题（FAQ）
+    url: https://github.com/Gcsimple/cogniterm/blob/main/docs/faq.md
+    about: 支持范围、数据与隐私、审批语义、模型与会话行为。

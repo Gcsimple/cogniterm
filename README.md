@@ -1,5 +1,7 @@
 # CogniTerm
 
+**中文** · [English](README.en.md)
+
 **A macOS terminal where the AI agent and your shell share one execution plane.**
 
 一个把 AI agent 和终端缝进同一个窗口的 macOS 原生终端。agent 想执行的命令，最终落在**你能看见、能接管**的那个 PTY 里。
@@ -307,21 +309,24 @@ Packages/
 
 scripts/              构建链与质量门（见 CONTRIBUTING.md）
                       build-app / install-app / make-release / vendor-runtime /
-                      fetch-runtime / run-tests / check-docs；runtime-versions.env 钉版本
-docs/                 设计文档（研究稿、决策记录）与 releasing.md 发布清单
+                      vendor-swiftterm / fetch-runtime / run-tests / check-docs；
+                      runtime-versions.env 钉版本
+docs/                 文档索引、排错与 FAQ、设计记录（见 docs/README.md）；releasing.md 是发布清单
 ```
 
 ---
 
 ## 设计文档
 
-仓库里的 `docs/` 是设计与决策记录，写的是**为什么这样做**，包含被否掉的方案和实证依据：
+仓库里的 `docs/` 是设计与决策记录，写的是**为什么这样做**，包含被否掉的方案和实证依据。
+[`docs/README.md`](docs/README.md) 是文档索引，标注哪些仍在维护、哪些是历史决策记录。
 
 - [`docs/dsh-as-agentic-core-proposal.md`](docs/dsh-as-agentic-core-proposal.md) — 把 dsh 收编为 agentic core：三条路线对比、profile 裁剪、决策记录
 - [`docs/agent-terminal-fusion.md`](docs/agent-terminal-fusion.md) — 两个执行平面的断层分析与缝合方案
 - [`docs/terminal-interaction-upgrade.md`](docs/terminal-interaction-upgrade.md) — 终端交互盘点与分层实施
 - [`docs/ssh-remote-support-proposal.md`](docs/ssh-remote-support-proposal.md) — SSH 会话的架构接缝与选项注入防线
 
+遇到「装不上 / 连不上 / 审批不对」先看 [排错指南](docs/troubleshooting.md) 与 [常见问题](docs/faq.md)。
 版本变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ---
@@ -341,7 +346,8 @@ docs/                 设计文档（研究稿、决策记录）与 releasing.md
 
 ## 参与贡献
 
-开发环境、构建/测试命令、仓库地图与敏感区约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。提交前至少跑：
+开发环境、构建/测试命令、仓库地图与敏感区约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+参与讨论、提 issue 与提交 PR 即表示同意遵守 [行为准则](CODE_OF_CONDUCT.md)。提交前至少跑：
 
 ```bash
 scripts/run-tests.sh
