@@ -118,23 +118,41 @@ A few deliberate trade-offs:
 
 ### Download
 
-Don't want to build it yourself? Get `CogniTerm-<version>-macos-arm64.zip` from [Releases](https://github.com/Gcsimple/cogniterm/releases/latest) (about 250 MB, **with the Node and dsh runtime bundled**, nothing else to install).
+Don't want to build it yourself? Grab a release from [Releases](https://github.com/Gcsimple/cogniterm/releases/latest)
+(about 250 MB, **with the Node and dsh runtime bundled**, nothing else to install). Each release ships
+two packages with identical contents:
 
-Unzip and drag it into `/Applications`. The bundle is **ad-hoc signed and not notarized**: on first launch use right-click → Open; if Gatekeeper reports "damaged and can't be opened", run once:
+| Package | How to install |
+|---|---|
+| `CogniTerm-<version>-macos-arm64.dmg` (recommended) | open the image → drag CogniTerm onto the `Applications` shortcut → eject |
+| `CogniTerm-<version>-macos-arm64.zip` | unzip, then drag `CogniTerm.app` into `/Applications` |
+
+Both end up as `/Applications/CogniTerm.app` — **keep only one copy**, since duplicates with the same
+bundle id fight over LaunchServices resolution.
+
+Every package comes with a matching `.sha256`. **Verify before installing** (keep both files in the same directory):
+
+```bash
+cd ~/Downloads
+shasum -a 256 -c CogniTerm-<version>-macos-arm64.dmg.sha256
+# or: shasum -a 256 -c CogniTerm-<version>-macos-arm64.zip.sha256
+# CogniTerm-<version>-macos-arm64.dmg: OK
+```
+
+If you see `FAILED` or `No such file or directory`, do not install — download again and only mount or
+unzip once verification passes.
+
+**Gatekeeper limitation**: the packages are **ad-hoc signed and not notarized** (no Developer ID). On first
+launch you must right-click → Open in Finder (a double-click is blocked); the system remembers the choice
+afterwards. This applies to both DMG and zip. If Gatekeeper reports "damaged and can't be opened", first
+confirm the checksum above is `OK`, then clear the quarantine attribute once:
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/CogniTerm.app
 ```
 
-The download page also provides `.zip.sha256`. **Verify before unzipping** (both files must be in the same directory):
-
-```bash
-cd ~/Downloads
-shasum -a 256 -c CogniTerm-<version>-macos-arm64.zip.sha256
-# CogniTerm-<version>-macos-arm64.zip: OK
-```
-
-If you see `FAILED` or `No such file or directory`, do not unzip — download again and only unzip once verification passes.
+This is not a prompt you can sidestep: without notarization there is no "open without a prompt" path, and
+managed environments may block the app outright via MDM policy.
 
 ### Requirements
 

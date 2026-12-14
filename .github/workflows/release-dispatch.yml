@@ -1,0 +1,108 @@
+name: release-dispatch
+
+# 手动触发的**打包**工作流：在 macOS runner 上跑同一条 scripts/make-release.sh，
+# 把 zip / dmg 与两个 .sha256 作为 workflow artifacts 上传，供维护者下载后手动发布。
+#
+# 刻意不做的事：
+#   - 不创建 GitHub Release（发布仍按 docs/releasing.md 由维护者在本地执行）；
+#   - 不签名、不公证：产物与本地 make-release 完全一致（ad-hoc 签名、未公证）；
+#   - 不设为 required check，不影响 PR 合并。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "可选：期望版本号（须与工程 MARKETING_VERSION 一致；留空则使用工程值）"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-dispatch-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: 打包 zip / dmg
+    # macos-15 为 Apple Silicon（arm64）镜像；macos-14 已退役，不要再用。
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 工具链自检
+        run: |
+          set -euo pipefail
+          uname -m
+          xcodebuild -version
+          swift --version
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "::error::分发包只支持 Apple Silicon；runner 架构为 $(uname -m)"
+            exit 1
+          fi
+          XCODE_MAJOR="$(xcodebuild -version | awk 'NR==1 {split($2, v, "."); print v[1]}')"
+          if [ "${XCODE_MAJOR:-0}" -lt 16 ]; then
+            echo "::error::需要 Xcode 16+，当前为 ${XCODE_MAJOR:-未知}"
+            exit 1
+          fi
+          command -v hdiutil >/dev/null 2>&1 || { echo "::error::缺少 hdiutil，无法制作 DMG"; exit 1; }
+
+      - name: 校验版本号
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          PROJECT_VERSION="$(awk -F'= ' '/MARKETING_VERSION = /{gsub(/;/,"",$2); print $2; exit}' \
+            App/CogniTerm.xcodeproj/project.pbxproj)"
+          echo "工程版本：${PROJECT_VERSION}"
+          if [ -n "${INPUT_VERSION}" ] && [ "${INPUT_VERSION}" != "${PROJECT_VERSION}" ]; then
+            echo "::error::输入版本 ${INPUT_VERSION} 与工程 MARKETING_VERSION ${PROJECT_VERSION} 不一致"
+            exit 1
+          fi
+
+      - name: Vendor runtime
+        run: scripts/vendor-runtime.sh
+
+      - name: 构建并打包（zip + dmg）
+        run: scripts/make-release.sh
+
+      - name: 校验产物
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -lh
+          for f in *.sha256; do
+            shasum -a 256 -c "$f"
+          done
+          hdiutil verify ./*.dmg
+
+      - name: 上传 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cogniterm-macos-arm64-${{ github.run_number }}
+          path: |
+            dist/*.zip
+            dist/*.dmg
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 运行摘要
+        run: |
+          set -euo pipefail
+          {
+            echo "## CogniTerm 打包结果"
+            echo
+            echo "**这些 artifacts 不是 GitHub Release**：要发布请按 \`docs/releasing.md\` 手动上传"
+            echo "zip / dmg 与两个 \`.sha256\`。产物是 ad-hoc 签名、未公证。"
+            echo
+            echo '```'
+            ( cd dist && ls -lh ./*.zip ./*.dmg ./*.sha256 )
+            echo '```'
+            echo
+            echo '```'
+            ( cd dist && shasum -a 256 ./*.zip ./*.dmg )
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

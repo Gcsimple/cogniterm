@@ -121,24 +121,37 @@ macOS 14+ · Xcode 16+ · Swift / SwiftUI · SwiftTerm · ACP · MCP · 无 Elec
 ### 直接下载
 
 不想自己编？到 [Releases](https://github.com/Gcsimple/cogniterm/releases/latest) 下载
-`CogniTerm-<version>-macos-arm64.zip`（约 250MB，**内置 Node 与 dsh 运行时**，不用另装）。
+（约 250MB，**内置 Node 与 dsh 运行时**，不用另装）。同一次发布提供两种包，内容相同：
 
-解压后拖进 `/Applications`。这个包是 **ad-hoc 签名、未公证**：首次启动要右键 → 打开；
-如果被 Gatekeeper 拦成「已损坏，无法打开」，执行一次
+| 包 | 安装方式 |
+|---|---|
+| `CogniTerm-<version>-macos-arm64.dmg`（推荐） | 打开镜像 → 把 CogniTerm 拖到 `Applications` 快捷方式 → 推出镜像 |
+| `CogniTerm-<version>-macos-arm64.zip` | 解压后把 `CogniTerm.app` 拖进 `/Applications` |
+
+两种方式装出来都是 `/Applications/CogniTerm.app`，**只留一份**——同 bundle id 的副本会抢
+LaunchServices 解析。
+
+每个包都配一个同名 `.sha256`。**安装前先校验**（包与 `.sha256` 放在同一目录）：
+
+```bash
+cd ~/Downloads
+shasum -a 256 -c CogniTerm-<version>-macos-arm64.dmg.sha256
+# 或：shasum -a 256 -c CogniTerm-<version>-macos-arm64.zip.sha256
+# CogniTerm-<version>-macos-arm64.dmg: OK
+```
+
+出现 `FAILED` 或 `No such file or directory` 时不要安装，重新下载；校验通过再挂载或解压。
+
+**Gatekeeper 限制**：分发包是 **ad-hoc 签名、未公证**，没有 Developer ID。首次启动必须
+在 Finder 里右键 →「打开」（双击会被拦），放行一次后系统会记住；DMG 与 zip 都一样。
+如果被拦成「已损坏，无法打开」，先确认上面的校验是 `OK`，再清一次隔离属性：
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/CogniTerm.app
 ```
 
-下载页同时提供 `.zip.sha256`。**解压前先校验**（两个文件要放在同一目录）：
-
-```bash
-cd ~/Downloads
-shasum -a 256 -c CogniTerm-<version>-macos-arm64.zip.sha256
-# CogniTerm-<version>-macos-arm64.zip: OK
-```
-
-出现 `FAILED` 或 `No such file or directory` 时不要解压，重新下载；校验通过再解压。
+这不是可以绕过的提示：没有公证就没有「无提示直接打开」的路径，企业环境还可能被 MDM
+策略直接拦下。
 
 ### 依赖
 
