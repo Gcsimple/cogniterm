@@ -23,6 +23,8 @@ dsh-home/
 # ---- 本地环境与密钥 ----
 .env
 *.env
+# 例外：runtime 版本钉点是源码，必须入库
+!scripts/runtime-versions.env
 *.key
 *.p12
 secrets.yml

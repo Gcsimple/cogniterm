@@ -1,0 +1,50 @@
+name: macos-ci
+
+# 先只允许手动触发（workflow_dispatch），不设为 required check。
+# 原因：完整构建/测试需要 macOS 14+ / Apple Silicon / Xcode 16+ 与网络下载
+# node + dsh，成本高且当前不阻塞合并。稳定后再评估改为 pull_request 触发。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: macOS 构建与测试
+    # macos-15 为 Apple Silicon（arm64）镜像，符合本项目的支持矩阵。
+    # 注意：macos-14 已于 2026-11-02 退役，不要再用。
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 工具链自检
+        run: |
+          set -euo pipefail
+          uname -m
+          xcodebuild -version
+          swift --version
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "::error::本项目只支持 Apple Silicon；runner 架构为 $(uname -m)"
+            exit 1
+          fi
+          XCODE_MAJOR="$(xcodebuild -version | awk 'NR==1 {split($2, v, "."); print v[1]}')"
+          if [ "${XCODE_MAJOR:-0}" -lt 16 ]; then
+            echo "::error::需要 Xcode 16+，当前为 ${XCODE_MAJOR:-未知}"
+            exit 1
+          fi
+
+      - name: Vendor runtime
+        run: scripts/vendor-runtime.sh
+
+      - name: 构建与产物校验
+        run: scripts/build-app.sh
+
+      - name: 全量测试
+        run: scripts/run-tests.sh

@@ -63,6 +63,21 @@ fi
 
 [ -d "$APP" ] || { echo "!! 找不到 Release 产物：$APP" >&2; exit 1; }
 
+# ── 许可与第三方声明：必须在签名之前进包，才能被签名 seal 覆盖 ─────────────
+# 分发合规要求 LICENSE 随二进制一起走；SwiftTerm 是 vendored 代码，单独保留其许可。
+LICENSE_DIR="$APP/Contents/Resources/Licenses"
+rm -rf "$LICENSE_DIR"
+mkdir -p "$LICENSE_DIR"
+copy_license() {
+  local src="$REPO/$1" dst="$LICENSE_DIR/$2"
+  [ -f "$src" ] || { echo "!! 缺少许可文件：$src" >&2; exit 1; }
+  cp "$src" "$dst"
+}
+echo "==> 拷贝许可与第三方声明 → Contents/Resources/Licenses/"
+copy_license "LICENSE" "LICENSE"
+copy_license "THIRD_PARTY_NOTICES.md" "THIRD_PARTY_NOTICES.md"
+copy_license "Packages/SwiftTerm/LICENSE-SwiftTerm.txt" "LICENSE-SwiftTerm.txt"
+
 # ── 分发前必须自己签一次 ────────────────────────────────────────────────
 # 工程里是 CODE_SIGNING_ALLOWED = NO（开发期不需要签名，Xcode 什么都不做），
 # 但这样一来 bundle 只有一个链接器给主可执行文件打的 ad-hoc 签名，**没有 seal**：
@@ -83,6 +98,11 @@ test -x "$APP/Contents/Resources/runtime/node-darwin-arm64/bin/node" \
   || { echo "!! 内置 node 没进包：agent 起不来" >&2; exit 1; }
 test -d "$APP/Contents/Resources/runtime/node_modules/@deepseek-ai/dsh" \
   || { echo "!! dsh 运行时没进包" >&2; exit 1; }
+
+for license_file in LICENSE THIRD_PARTY_NOTICES.md LICENSE-SwiftTerm.txt; do
+  test -f "$LICENSE_DIR/$license_file" \
+    || { echo "!! 许可文件没进包：Contents/Resources/Licenses/$license_file" >&2; exit 1; }
+done
 
 GOT_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")"
 [ "$GOT_ID" = "$BUNDLE_ID" ] || { echo "!! bundle id 是 ${GOT_ID}，期望 ${BUNDLE_ID}" >&2; exit 1; }
@@ -112,4 +132,4 @@ echo "    sha256 : ${SHA}"
 echo "    签名   : $(codesign -dv "$APP" 2>&1 | awk -F'=' '/Signature/{print $2}')（ad-hoc）"
 echo
 echo "上传（仓库已配好凭据时）："
-echo "    gh release create v${VERSION} \"${ZIP}\" --title \"v${VERSION}\""
+echo "    gh release create \"v${VERSION}\" \"${ZIP}\" \"${ZIP}.sha256\" --title \"v${VERSION}\""
