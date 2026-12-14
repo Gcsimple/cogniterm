@@ -27,7 +27,6 @@ struct TranscriptRow: Identifiable {
 @MainActor
 final class ConversationModel: ObservableObject {
     @Published private(set) var rows: [TranscriptRow] = []
-    @Published private(set) var pendingPermission: PendingPermission?
     @Published private(set) var isWorking = false
     /// usage_update 事件上报的上下文占用（used / size）。
     @Published private(set) var usage: (used: Int64, size: Int64)?
@@ -71,27 +70,109 @@ final class ConversationModel: ObservableObject {
             return !command.isEmpty
         }
 
+        /// 「允许」按钮是否可用。命令没关联上 = 用户不知道要批准什么，
+        /// 只能拒绝/取消（fail-closed）。视图与测试读同一个判定。
+        var isApprovable: Bool { hasCommandText }
+
+        /// 审批请求是否带了 toolCallId。缺它就无法把这次审批关联到任何一条命令，
+        /// 也就绝不能自动放行（只能让用户看着"未关联到命令"的卡片人工决定）。
+        var hasToolCallId: Bool {
+            guard let id = params.toolCall.primaryId else { return false }
+            return !id.isEmpty
+        }
+
+        /// 关联失败时卡片上的标注；有关联则为 nil。
+        ///
+        /// 两种失败分开说：缺 toolCallId 是协议信息缺失（最危险，旧实现会拿
+        /// "最近一次快照"顶替），有 id 但快照没到只是时序问题。
+        var associationNotice: String? {
+            guard !hasCommandText else { return nil }
+            return hasToolCallId
+                ? "未关联到命令（命令文本缺失）"
+                : "未关联到命令（审批请求缺少 toolCallId）"
+        }
+
         /// 工具名（dsh 0.2：tool_call 事件的 title）。
         var toolName: String {
             snapshot?.title ?? snapshot?.name ?? params.toolCall.kind ?? "bash"
         }
     }
 
+    /// 统一待审批队列的一项：ACP 工具权限 或 终端命令。
+    ///
+    /// 两条通道原先各挂一个 `@Published` 单值，界面只能分别看到"最新的一个"，
+    /// 也没法回答"现在到底有几件事等我"。合并成一条有序队列后：顺序 = 到达顺序，
+    /// 总数由 `pendingApprovalCount` 直接给出，界面只呈现队首。
+    enum PendingApproval: Identifiable {
+        case permission(PendingPermission)
+        case terminal(PendingTerminalCommand)
+
+        var id: UUID {
+            switch self {
+            case .permission(let pending): return pending.id
+            case .terminal(let pending): return pending.id
+            }
+        }
+
+        /// 队列行上的类型标注。
+        var kindTitle: String {
+            switch self {
+            case .permission: return "工具权限"
+            case .terminal: return "终端命令"
+            }
+        }
+    }
+
+    /// 待审批队列（到达顺序）。UI 只展示首项 + 总数，处理完自动露出下一条。
+    @Published private(set) var pendingApprovals: [PendingApproval] = []
+
+    var pendingApprovalCount: Int { pendingApprovals.count }
+
+    var headApproval: PendingApproval? { pendingApprovals.first }
+
+    /// 队首之后是否还有别的待审批（界面提示"处理完这条后继续"）。
+    var pendingApprovalCountBehindHead: Int { max(0, pendingApprovals.count - 1) }
+
+    /// 兼容读法：当前挂起的 ACP 审批（队列里第一条该类型）。
+    var pendingPermission: PendingPermission? {
+        for approval in pendingApprovals {
+            if case .permission(let pending) = approval { return pending }
+        }
+        return nil
+    }
+
+    /// 兼容读法：当前挂起的终端命令审批（队列里第一条该类型）。
+    var pendingTerminalCommand: PendingTerminalCommand? {
+        for approval in pendingApprovals {
+            if case .terminal(let pending) = approval { return pending }
+        }
+        return nil
+    }
+
     func makeAnswerer() -> PermissionAnswerer {
         UIAnswerer(model: self)
     }
 
-    /// 把一次反向审批请求挂到 UI，并保存其续体（仅 MainActor）。
+    /// 把一次反向审批请求挂到统一队列，并保存其续体（仅 MainActor）。
+    ///
+    /// 只按 toolCallId 关联命令：**没有**"退回最近一次快照"的兜底。
+    /// 旧实现里缺失 toolCallId 时会拿上一条工具调用的命令顶替，结果审批卡
+    /// 展示的是 A、允许的却可能是 B——这正是要消除的歧义。
     func enqueuePending(params: PermissionRequestParams,
                         continuation: CheckedContinuation<PermissionResponse, Never>) {
         let snapshot = params.toolCall.primaryId.flatMap { toolCalls.snapshot(for: $0) }
-            ?? toolCalls.latestSnapshot()
-        pendingPermission = PendingPermission(params: params, snapshot: snapshot, continuation: continuation)
+        let pending = PendingPermission(params: params, snapshot: snapshot, continuation: continuation)
+        pendingApprovals.append(.permission(pending))
+        appendSystem(pending.associationNotice.map { "agent 请求工具审批，\($0)，等待人工确认…" }
+                     ?? "agent 请求工具审批（\(pending.toolName)），等待审批…")
     }
 
     func respond(_ response: PermissionResponse) {
-        guard let pending = pendingPermission else { return }
-        pendingPermission = nil
+        guard let index = pendingApprovals.firstIndex(where: { approval in
+            if case .permission = approval { return true }
+            return false
+        }) else { return }
+        guard case .permission(let pending) = pendingApprovals.remove(at: index) else { return }
         pending.continuation.resume(returning: response)
         if case .selected = response.status {
             let allowed = response.optionId?.localizedCaseInsensitiveContains("allow") == true
@@ -109,8 +190,8 @@ final class ConversationModel: ObservableObject {
     /// 副作用双倍——`rm -rf` / `git push` 类命令出一次事故就够记一辈子。
     /// reject 是这里唯一安全语义。
     func respondRunInTerminal() {
-        guard let pending = pendingPermission else { return }
-        pendingPermission = nil
+        guard let index = firstPermissionIndex() else { return }
+        guard case .permission(let pending) = pendingApprovals.remove(at: index) else { return }
         pending.continuation.resume(returning: pending.params.responseRejecting())
         rows.append(TranscriptRow(kind: .system,
                                   text: "已拒绝 agent 直接执行，命令改在终端运行"))
@@ -134,6 +215,9 @@ final class ConversationModel: ObservableObject {
         let execution: CommandExecutionTarget
         /// agent 的**本地**文件域（远程会话下与执行目录不是一回事）。
         let localWorkspaceRoot: String?
+        /// 风险判定结果（PolicyEngine）。在入队时算一次并存住：卡片、规则、
+        /// 日志读的是同一份结论，不会因为界面刷新时状态不同而漂移。
+        let risk: RiskAssessment
         /// 服务端（TerminalMCPServer）传入的应答闭包；它在 withCheckedContinuation
         /// 里 resume，所以这里只存闭包，不持有 continuation。
         fileprivate let completion: (TerminalCommandDecision) -> Void
@@ -141,42 +225,39 @@ final class ConversationModel: ObservableObject {
         init(command: String,
              execution: CommandExecutionTarget,
              localWorkspaceRoot: String?,
+             risk: RiskAssessment,
              completion: @escaping (TerminalCommandDecision) -> Void) {
             self.command = command
             self.execution = execution
             self.localWorkspaceRoot = localWorkspaceRoot
+            self.risk = risk
             self.completion = completion
         }
-    }
 
-    @Published private(set) var pendingTerminalCommand: PendingTerminalCommand?
+        /// 审批通过时冻结的执行记录（会话 id + 展示名 + 目录 + 命令摘要）。
+        var approval: TerminalCommandApproval {
+            TerminalCommandApproval(command: command, target: execution)
+        }
+    }
 
     /// TerminalCommandGate 实现：closed 全拒；rules 命中规则自动放行；
     /// 其余（strict 或 rules 未命中）弹审批卡等人。
     func requestTerminalCommand(_ command: String,
                                 execution: CommandExecutionTarget,
                                 completion: @escaping (TerminalCommandDecision) -> Void) {
+        let invocation = riskInvocation(for: command, execution: execution)
         switch policyMode {
         case .closed:
             appendSystem("闭关模式：已自动拒绝 agent 的终端命令请求")
             completion(.reject)
             return
         case .rules:
-            // 远程会话**不做**越界判定：`workspaceRoot` 是本地路径，拿它去比
-            // 远端的绝对路径只会把所有远程命令都标成"访问工作区之外"（纯噪音，
-            // 而且会训练用户无视这个标签）。真正的远端边界要另开一条 ssh 才能
-            // 验证，成本与收益不成比例；此时传 nil 让规则只按命令模式匹配，
-            // 方向是保守的（该弹卡照样弹卡）。
-            let localRoot = execution.isRemote ? nil : workspaceRoot
-            let invocation = CommandInvocation(
-                tool: TerminalMCP.toolName,
-                command: command,
-                cwd: execution.directory ?? localRoot,
-                workspaceRoot: localRoot
-            )
+            // 远程会话由 `riskInvocation` 传 nil workspaceRoot：`workspaceRoot`
+            // 是本地路径，拿它去比远端绝对路径只会把远程命令全标成越界（噪音，
+            // 还会训练用户无视标签）。规则只按命令模式匹配，方向保守。
             if let rule = ruleSet.automaticAllow(for: invocation) {
                 appendSystem("规则命中自动允许：\(rule.pattern)")
-                completion(.allow)
+                completion(.allow(TerminalCommandApproval(command: command, target: execution)))
                 return
             }
         case .strict:
@@ -185,11 +266,27 @@ final class ConversationModel: ObservableObject {
         appendSystem(execution.isRemote
                      ? "agent 请求在远程终端执行命令（\(execution.summary)），等待审批…"
                      : "agent 请求在终端执行命令，等待审批…")
-        pendingTerminalCommand = PendingTerminalCommand(
+        pendingApprovals.append(.terminal(PendingTerminalCommand(
             command: command,
             execution: execution,
             localWorkspaceRoot: workspaceRoot,
+            risk: RiskEvaluator.assess(invocation),
             completion: completion
+        )))
+    }
+
+    /// 风险判定/规则匹配共用的调用描述。
+    ///
+    /// 远程会话的 `workspaceRoot` 传 nil（越界检查对远端没有意义），本地则用
+    /// 当前工作区；`cwd` 取实际执行目录，没指定时退回工作区。
+    private func riskInvocation(for command: String,
+                                execution: CommandExecutionTarget) -> CommandInvocation {
+        let localRoot = execution.isRemote ? nil : workspaceRoot
+        return CommandInvocation(
+            tool: TerminalMCP.toolName,
+            command: command,
+            cwd: execution.directory ?? localRoot,
+            workspaceRoot: localRoot
         )
     }
 
@@ -209,22 +306,41 @@ final class ConversationModel: ObservableObject {
 
     /// 服务端超时放弃：fail-closed 了结（用户迟到点"允许"时 pending 已清，no-op）。
     func cancelTerminalCommandRequest() {
-        guard let pending = pendingTerminalCommand else { return }
-        pendingTerminalCommand = nil
+        guard let pending = removeFirstTerminalPending() else { return }
         pending.completion(.reject)
         appendSystem("终端命令审批超时，已作废（fail-closed：未执行）")
     }
 
     /// 审批卡出口。
+    ///
+    /// 「允许」返回的不是一个裸信号，而是带着 `execution`（sessionID / label /
+    /// directory）与命令摘要的不可变记录。之后用户怎么切标签，注入都只认这份记录。
     func respondTerminalCommand(allow: Bool) {
-        guard let pending = pendingTerminalCommand else { return }
-        pendingTerminalCommand = nil
-        pending.completion(allow ? .allow : .reject)
+        guard let pending = removeFirstTerminalPending() else { return }
         if allow {
-            appendSystem("已允许：命令正在你的终端里执行")
+            pending.completion(.allow(pending.approval))
+            appendSystem("已允许：命令将在 \(pending.execution.summary) 执行（目标已绑定）")
         } else {
+            pending.completion(.reject)
             appendSystem("已拒绝：命令未执行")
         }
+    }
+
+    private func firstPermissionIndex() -> Int? {
+        pendingApprovals.firstIndex { approval in
+            if case .permission = approval { return true }
+            return false
+        }
+    }
+
+    @discardableResult
+    private func removeFirstTerminalPending() -> PendingTerminalCommand? {
+        guard let index = pendingApprovals.firstIndex(where: { approval in
+            if case .terminal = approval { return true }
+            return false
+        }) else { return nil }
+        guard case .terminal(let pending) = pendingApprovals.remove(at: index) else { return nil }
+        return pending
     }
 
     // MARK: - session/update 接入
@@ -332,9 +448,21 @@ final class ConversationModel: ObservableObject {
         usage = nil
         expandedResultRows.removeAll()
         toolCalls.clear()
-        // 挂起的终端命令审批跟着旧会话一起作废（fail-closed：不执行）。
-        if pendingTerminalCommand != nil {
-            cancelTerminalCommandRequest()
+        // 统一队列里挂着的审批全部跟着旧会话作废（fail-closed：一条都不执行）。
+        // ACP 侧的 continuation 也必须应答，否则 PermissionBroker 的串行链
+        // 会永远停在这条请求上，新会话的审批再也进不来。
+        let discarded = pendingApprovals
+        pendingApprovals.removeAll()
+        for approval in discarded {
+            switch approval {
+            case .permission(let pending):
+                pending.continuation.resume(returning: .reject())
+            case .terminal(let pending):
+                pending.completion(.reject)
+            }
+        }
+        if !discarded.isEmpty {
+            appendSystem("新会话开始：\(discarded.count) 条待审批请求已作废（fail-closed：未执行）")
         }
     }
 
@@ -420,12 +548,13 @@ private final class UIAnswerer: PermissionAnswerer, @unchecked Sendable {
 
                 switch model.policyMode {
                 case .closed:
+                    model.appendSystem("闭关模式：已自动拒绝 agent 的工具调用审批请求")
                     continuation.resume(returning: .reject())
                     return
                 case .rules:
-                    // 命令文本由 tool_call 事件补给；关联不上就不做规则自动放行（fail-closed）。
+                    // 命令文本只能按 toolCallId 关联。**不**退回最近一次快照：
+                    // 拿上一条命令给这次审批背书，等于用错命令做自动放行判定。
                     let snapshot = request.toolCall.primaryId.flatMap { model.toolCalls.snapshot(for: $0) }
-                        ?? model.toolCalls.latestSnapshot()
                     if let command = snapshot?.commandText, !command.isEmpty {
                         let invocation = CommandInvocation(
                             tool: snapshot?.title ?? snapshot?.name ?? "bash",
@@ -438,6 +567,9 @@ private final class UIAnswerer: PermissionAnswerer, @unchecked Sendable {
                             continuation.resume(returning: request.responseAllowing())
                             return
                         }
+                    } else {
+                        // 关联不上 → 不允许自动放行，但要让用户知道为什么突然要人工点。
+                        model.appendSystem("审批请求未关联到命令（缺少 toolCallId 或命令文本），已跳过规则自动放行，转人工审批")
                     }
                 case .strict:
                     break

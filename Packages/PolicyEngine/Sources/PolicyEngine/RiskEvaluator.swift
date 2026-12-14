@@ -25,6 +25,33 @@ public struct RiskAssessment: Sendable, Equatable {
     public var tags: RiskTags
     public var needsHumanApproval: Bool
     public var reasons: [String]
+
+    /// 审批卡上的三档风险。只做展示分级，不参与自动放行判定
+    /// （放行与否仍看 `needsHumanApproval` / 规则匹配）。
+    ///
+    /// - low：纯只读命令（`ls` / `git status` / `cat 工作区内文件`）；
+    /// - high：删除、提权、代码外发、复合/无法解析——这四类出错不可逆；
+    /// - medium：其余需要人工确认的写入 / 网络 / 装包 / 越界访问。
+    public var level: RiskLevel {
+        guard needsHumanApproval else { return .low }
+        let severe: RiskTags = [.deletes, .privilegeEscalation, .outboundVCS, .compoundOrUnparseable]
+        return tags.intersection(severe).isEmpty ? .medium : .high
+    }
+}
+
+public enum RiskLevel: String, Sendable, Equatable, CaseIterable {
+    case low
+    case medium
+    case high
+
+    /// 审批卡角标文案。
+    public var displayName: String {
+        switch self {
+        case .low: return "低风险"
+        case .medium: return "中风险"
+        case .high: return "高风险"
+        }
+    }
 }
 
 /// 命令风险评级：用于审批卡风险标签展示，以及"严格模式只读自动放行"清单的反向校验。

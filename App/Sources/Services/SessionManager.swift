@@ -250,7 +250,56 @@ extension SessionManager: TerminalCommandExecutor {
     var commandTargetDescription: String { activeSession.commandTargetDescription }
     var commandExecutionTarget: CommandExecutionTarget { activeSession.commandExecutionTarget }
 
+    /// 旧路径（没有绑定目标）：注入当前活跃会话。新路径见下面按 id 定位的重载。
     func runCommandCaptured(_ command: String, onCapture: @escaping @MainActor (String) -> Void) {
         activeSession.runCommandCaptured(command, onCapture: onCapture)
+    }
+
+    /// 审批目标现在还成立吗？
+    ///
+    /// 旧实现注入时才取「当前活跃会话」，于是"批准本地 → 切到 SSH → 命令落到远程"
+    /// 是完全合法的执行路径。现在审批记录里带 sessionID：按 id 找会话，
+    /// 找不到 = 标签已关闭；找到了但 label / directory 变了 = 目标漂移。
+    /// 两种都 fail-closed，由 server 给用户和 agent 明确错误。
+    func validateExecutionTarget(_ target: CommandExecutionTarget) -> ExecutionTargetStatus {
+        guard let sessionID = target.sessionID else { return .valid }
+        guard let session = sessions.first(where: { $0.id == sessionID }) else {
+            return .sessionClosed
+        }
+        let actual = session.commandExecutionTarget
+        guard actual == target else {
+            return .targetMismatch(expected: target, actual: actual)
+        }
+        return .valid
+    }
+
+    func isTerminalReady(for target: CommandExecutionTarget) -> Bool {
+        session(for: target)?.isTerminalReady ?? false
+    }
+
+    func isCapturingCommand(for target: CommandExecutionTarget) -> Bool {
+        session(for: target)?.isCapturingCommand ?? false
+    }
+
+    /// 按批准目标注入：命令只进用户批准的那条会话，不会跟着活跃标签走。
+    @discardableResult
+    func runCommandCaptured(_ command: String,
+                            in target: CommandExecutionTarget,
+                            onCapture: @escaping @MainActor (String) -> Void) -> ExecutionTargetStatus {
+        let status = validateExecutionTarget(target)
+        guard status == .valid else { return status }
+        guard let session = session(for: target) else {
+            // 无 sessionID 的旧目标：沿用活跃会话（只存在于测试 fake 场景）。
+            activeSession.runCommandCaptured(command, onCapture: onCapture)
+            return .valid
+        }
+        session.runCommandCaptured(command, onCapture: onCapture)
+        return .valid
+    }
+
+    /// 目标对应的会话；无 sessionID 时退回活跃会话（兼容旧调用点）。
+    private func session(for target: CommandExecutionTarget) -> TerminalSession? {
+        guard let sessionID = target.sessionID else { return activeSession }
+        return sessions.first { $0.id == sessionID }
     }
 }

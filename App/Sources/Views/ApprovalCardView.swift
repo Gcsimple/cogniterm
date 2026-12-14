@@ -3,6 +3,29 @@ import AcpClient
 import PolicyEngine
 import Persistence
 
+/// 三档风险角标（低/中/高）。两张审批卡共用，保证同一份 `RiskAssessment`
+/// 在两条通道上的颜色和措辞完全一致。
+private struct RiskLevelBadge: View {
+    let level: RiskLevel
+
+    var body: some View {
+        Text(level.displayName)
+            .font(.caption2.weight(.semibold))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .foregroundStyle(color)
+            .background(color.opacity(0.16), in: Capsule())
+    }
+
+    private var color: Color {
+        switch level {
+        case .low: return .green
+        case .medium: return .orange
+        case .high: return .red
+        }
+    }
+}
+
 /// 原生审批卡：展示工具调用、风险标签与工作区边界，用户显式选择后才应答 ACP。
 /// 命令文本来自 ToolCallTracker 补给的快照（dsh 0.2 审批请求只带 toolCallId）。
 struct ApprovalCardView: View {
@@ -42,6 +65,18 @@ struct ApprovalCardView: View {
                 Text(pending.params.toolCall.title ?? "工具调用请求（等待审批）")
                     .font(.headline)
                 Spacer()
+                // 命令没关联上时不能显示"低风险"——空命令当然没有风险标签，
+                // 那是"未知"，不是"安全"。
+                if hasCommandText {
+                    RiskLevelBadge(level: risk.level)
+                } else {
+                    Text("风险未知")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .foregroundStyle(.secondary)
+                        .background(Color.secondary.opacity(0.15), in: Capsule())
+                }
                 ForEach(risk.reasons, id: \.self) { reason in
                     Text(reason)
                         .font(.caption2)
@@ -55,6 +90,14 @@ struct ApprovalCardView: View {
             Text(pending.toolName)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+
+            // 关联失败：缺 toolCallId 或命令文本还没到。绝不拿"最近一次工具调用"
+            // 顶替，卡片必须明确说这条审批没有对应命令，且禁止直接允许。
+            if let notice = pending.associationNotice {
+                Label(notice, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
 
             Text(command)
                 .font(.system(.body, design: .monospaced))
@@ -86,10 +129,14 @@ struct ApprovalCardView: View {
                     .keyboardShortcut("t", modifiers: .command)
                     .disabled(!hasCommandText)
                     .help("拒绝 agent 直接执行；命令改在你的终端里运行，输出自动回喂给它")
+                // 命令没关联上就不允许"直接允许"：用户看不到要执行什么，
+                // 这个按钮点下去等于签一张空白支票。
                 Button("允许") { respond(cancel: false, allow: true) }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
+                    .disabled(!pending.isApprovable)
+                    .help(pending.isApprovable ? "" : "命令内容未关联，不能直接允许；可先拒绝或取消")
             }
         }
         .padding(12)
@@ -131,6 +178,11 @@ struct TerminalCommandCard: View {
     var onAllow: () -> Void
     var onReject: () -> Void
 
+    /// 没有命令文本就没有可批准的对象（fail-closed：只能拒绝）。
+    private var hasCommandText: Bool {
+        !pending.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -139,6 +191,16 @@ struct TerminalCommandCard: View {
                 Text("agent 请求在终端执行命令")
                     .font(.headline)
                 Spacer()
+                if hasCommandText {
+                    RiskLevelBadge(level: pending.risk.level)
+                } else {
+                    Text("风险未知")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .foregroundStyle(.secondary)
+                        .background(Color.secondary.opacity(0.15), in: Capsule())
+                }
                 Text(TerminalMCP.toolName)
                     .font(.caption2)
                     .padding(.horizontal, 6)
@@ -146,7 +208,20 @@ struct TerminalCommandCard: View {
                     .background(Color.blue.opacity(0.12), in: Capsule())
             }
 
-            Text(pending.command)
+            // PolicyEngine 的风险理由（与 ACP 审批卡同一套标签）。
+            if !pending.risk.reasons.isEmpty {
+                HStack(spacing: 4) {
+                    ForEach(pending.risk.reasons, id: \.self) { reason in
+                        Text(reason)
+                            .font(.caption2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.15), in: Capsule())
+                    }
+                }
+            }
+
+            Text(pending.command.isEmpty ? "（缺少命令文本，不能执行）" : pending.command)
                 .font(.system(.body, design: .monospaced))
                 .textSelection(.enabled)
                 .padding(8)
@@ -190,6 +265,15 @@ struct TerminalCommandCard: View {
                     .truncationMode(.middle)
             }
 
+            // 执行目标与会话在批准时冻结：这里露出会话与命令指纹，方便事后对账
+            // （尤其多标签 + 期间切过会话的场景）。
+            if let sessionID = pending.execution.sessionID {
+                Text("审批绑定：会话 \(String(sessionID.uuidString.prefix(8))) · 命令摘要 \(pending.approval.commandDigest)")
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
             Text("允许后命令会注入你的终端执行（屏幕可见、可随时 Ctrl-C），输出自动回给 agent。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -204,6 +288,8 @@ struct TerminalCommandCard: View {
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
                     .tint(.blue)
+                    .disabled(!hasCommandText)
+                    .help(hasCommandText ? "" : "缺少命令文本，不能直接允许")
             }
         }
         .padding(12)

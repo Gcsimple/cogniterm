@@ -100,6 +100,11 @@ struct MainSplitView: View {
             mcp.onLateOutput = { command, output in
                 self.feedTerminalOutputBackToAgent(command: command, output: output)
             }
+            // App 侧否决（目标漂移 / 会话已关闭）也要进对话流：用户点了允许却没执行，
+            // 不能只在 agent 的工具结果里解释。
+            mcp.onNotice = { text in
+                conversation.appendSystem(text)
+            }
             // 零配置：自动播种 profile，有 Key 直连，无 Key 弹一次引导。
             await sidecar.bootstrap()
 
@@ -255,32 +260,39 @@ struct MainSplitView: View {
                 cwdDivergenceBar
                 TrajectoryView(conversation: conversation,
                                onRunCommand: runCommandFromMessage)
-                if let pending = conversation.pendingTerminalCommand {
-                    TerminalCommandCard(
-                        pending: pending,
-                        onAllow: { conversation.respondTerminalCommand(allow: true) },
-                        onReject: { conversation.respondTerminalCommand(allow: false) }
-                    )
+                // 两条审批通道（ACP 工具权限 / MCP 终端命令）共用一条队列：
+                // 顶部显示总数，下面只呈现队首；处理完自动露出下一条。
+                if conversation.pendingApprovalCount > 0 {
+                    pendingApprovalBanner
                 }
-                if let pending = conversation.pendingPermission {
-                    ApprovalCardView(
-                        pending: pending,
-                        workspaceRoot: conversation.workspaceRoot,
-                        onRespond: { conversation.respond($0) },
-                        onRemember: rememberRule,
-                        // 「在终端运行」：respond reject（dsh 不执行）+ 命令注入
-                        // 我们的 PTY + 输出捕获回喂。见 respondRunInTerminal。
-                        onRunInTerminal: { command in
-                            conversation.respondRunInTerminal()
-                            pendingTerminalCommand = command
-                            // 与 MCP 的 run_in_terminal 同一条路径：注入**活跃会话**
-                            // （本地或 SSH 一致）。写死本地单例的话，用户在 SSH
-                            // 会话里点「在终端运行」，命令会跑到看不见的本地终端里。
-                            sessions.runCommandCaptured(command) { output in
-                                feedTerminalOutputBackToAgent(command: command, output: output)
+                if let head = conversation.headApproval {
+                    switch head {
+                    case .terminal(let pending):
+                        TerminalCommandCard(
+                            pending: pending,
+                            onAllow: { conversation.respondTerminalCommand(allow: true) },
+                            onReject: { conversation.respondTerminalCommand(allow: false) }
+                        )
+                    case .permission(let pending):
+                        ApprovalCardView(
+                            pending: pending,
+                            workspaceRoot: conversation.workspaceRoot,
+                            onRespond: { conversation.respond($0) },
+                            onRemember: rememberRule,
+                            // 「在终端运行」：respond reject（dsh 不执行）+ 命令注入
+                            // 我们的 PTY + 输出捕获回喂。见 respondRunInTerminal。
+                            onRunInTerminal: { command in
+                                conversation.respondRunInTerminal()
+                                pendingTerminalCommand = command
+                                // 与 MCP 的 run_in_terminal 同一条路径：注入**活跃会话**
+                                // （本地或 SSH 一致）。写死本地单例的话，用户在 SSH
+                                // 会话里点「在终端运行」，命令会跑到看不见的本地终端里。
+                                sessions.runCommandCaptured(command) { output in
+                                    feedTerminalOutputBackToAgent(command: command, output: output)
+                                }
                             }
-                        }
-                    )
+                        )
+                    }
                 }
                 Divider()
                 ComposerView(sidecar: sidecar, conversation: conversation)
@@ -326,6 +338,32 @@ struct MainSplitView: View {
                 .frame(height: resolvedTerminalHeight(availableHeight: availableHeight))
             }
         }
+    }
+
+    /// 统一待审批队列的计数条。
+    ///
+    /// 两条通道合并后，用户需要一眼看到"还有几件事在等我"，而不是逐个猜。
+    /// 队首卡片由调用处渲染，这里只负责总数与类型提示。
+    private var pendingApprovalBanner: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "tray.full.fill")
+                .foregroundStyle(.orange)
+            Text("待审批 \(conversation.pendingApprovalCount) 条")
+                .font(.caption.weight(.semibold))
+            if let head = conversation.headApproval {
+                Text("· 当前：\(head.kindTitle)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if conversation.pendingApprovalCountBehindHead > 0 {
+                Text("· 处理完这条后继续")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
     }
 
     /// 面板最终高度。

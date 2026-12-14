@@ -90,8 +90,6 @@ public enum ToolCallCommandExtractor {
 /// 这里把 `tool_call` 事件的情报hold住，供 request_permission 到达时取用。
 public final class ToolCallTracker: @unchecked Sendable {
     private var snapshots: [String: ToolCallSnapshot] = [:]
-    /// 插入序（字典无序，"最近一次"按此判定）。
-    private var order: [String] = []
     private let lock = NSLock()
 
     public init() {}
@@ -102,7 +100,6 @@ public final class ToolCallTracker: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
 
         var snapshot = snapshots[id] ?? ToolCallSnapshot(toolCallId: id)
-        if snapshots[id] == nil { order.append(id) }
         switch event.sessionUpdate {
         case SessionUpdateEvent.Kind.toolCall:
             snapshot.title = event.title ?? snapshot.title
@@ -126,16 +123,12 @@ public final class ToolCallTracker: @unchecked Sendable {
         return snapshots[toolCallId]
     }
 
-    /// 最近一次快照（兜底：审批请求缺 toolCallId 时展示最近活动调用）。
-    public func latestSnapshot() -> ToolCallSnapshot? {
-        lock.lock(); defer { lock.unlock() }
-        guard let last = order.last else { return nil }
-        return snapshots[last]
-    }
+    // 不提供「最近一次快照」兜底：审批必须按 toolCallId 关联到具体命令。
+    // 旧实现的 latestSnapshot 会把上一条工具调用的命令顶给缺 ID 的审批请求，
+    // 导致审批卡展示 A、实际放行 B——歧义本身就是安全缺口。
 
     public func clear() {
         lock.lock(); defer { lock.unlock() }
         snapshots.removeAll()
-        order.removeAll()
     }
 }

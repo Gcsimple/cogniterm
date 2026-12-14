@@ -162,7 +162,11 @@ final class ConversationModelTests: XCTestCase {
         XCTAssertNil(decision, "卡片挂着，不能提前给答案")
 
         model.respondTerminalCommand(allow: true)
-        XCTAssertEqual(decision, .allow)
+        guard case .allow(let approval) = decision else {
+            return XCTFail("允许必须带着不可变执行记录返回，实际：\(String(describing: decision))")
+        }
+        XCTAssertEqual(approval.command, "ls -la")
+        XCTAssertEqual(approval.commandDigest, CommandDigest.of("ls -la"))
         XCTAssertNil(model.pendingTerminalCommand)
         XCTAssertTrue(model.rows.contains { $0.kind == .system && $0.text.contains("已允许") })
     }
@@ -196,7 +200,10 @@ final class ConversationModelTests: XCTestCase {
         ])
         var decision: TerminalCommandDecision?
         model.requestTerminalCommand("ls -la", target: "本地") { decision = $0 }
-        XCTAssertEqual(decision, .allow)
+        guard case .allow(let approval) = decision else {
+            return XCTFail("规则命中应返回 allow，实际：\(String(describing: decision))")
+        }
+        XCTAssertEqual(approval.command, "ls -la")
         XCTAssertNil(model.pendingTerminalCommand)
         XCTAssertTrue(model.rows.contains { $0.kind == .system && $0.text.contains("规则命中自动允许") })
 
@@ -217,9 +224,135 @@ final class ConversationModelTests: XCTestCase {
         XCTAssertNil(model.pendingTerminalCommand)
     }
 
+    // MARK: - 审批目标绑定 / 统一队列 / 风险标签
+
+    /// 缺 toolCallId：即使 tracker 里有"最近一次匹配规则的命令"，也绝不自动放行，
+    /// 卡片标注「未关联到命令」。
+    func testMissingToolCallIdNeverAutoAllowsFromLatestSnapshot() async throws {
+        let model = ConversationModel()
+        model.policyMode = .rules
+        model.ruleSet = RuleSet(rules: [
+            ApprovalRule(tool: "bash", pattern: "rm -rf *", workspaceScoped: false),
+        ])
+        // 旧实现的 latestSnapshot 会拿这条命令替缺失 ID 的审批背书。
+        let event = try JSONDecoder.acp.decode(SessionUpdateEvent.self, from: frame([
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-known",
+            "title": "bash",
+            "rawInput": ["command": "rm -rf build/"],
+        ]))
+        model.toolCalls.record(event)
+
+        let broker = PermissionBroker(answerer: model.makeAnswerer())
+        let answerTask = Task { @MainActor in
+            try? await broker.handleServerRequest(
+                method: AcpMethod.requestPermission,
+                params: try JSONEncoder.acp.encode(permissionParams(toolCallId: nil))
+            )
+        }
+
+        try await waitUntil { model.pendingPermission != nil }
+        let pending = try XCTUnwrap(model.pendingPermission)
+        XCTAssertFalse(pending.hasToolCallId)
+        XCTAssertFalse(pending.hasCommandText)
+        XCTAssertFalse(pending.isApprovable, "未关联到命令时「允许」必须禁用")
+        XCTAssertEqual(pending.associationNotice, "未关联到命令（审批请求缺少 toolCallId）")
+        XCTAssertNil(pending.snapshot, "缺 toolCallId 时不允许回落最近一次快照")
+        XCTAssertTrue(model.rows.contains { $0.text.contains("跳过规则自动放行") },
+                      "关联失败的处理结果要进对话流")
+
+        model.respond(.reject())
+        _ = await answerTask.value
+    }
+
+    /// 终端命令审批卡的三档风险来自 PolicyEngine，并在入队时冻结。
+    func testTerminalApprovalCarriesRiskLevel() throws {
+        let model = ConversationModel()
+        model.workspaceRoot = "/Users/me/ws"
+        let execution = CommandExecutionTarget(sessionID: UUID(),
+                                               label: "本地",
+                                               directory: "/Users/me/ws",
+                                               isRemote: false)
+
+        model.requestTerminalCommand("git status", execution: execution) { _ in }
+        XCTAssertEqual(try XCTUnwrap(model.pendingTerminalCommand).risk.level, .low)
+        model.respondTerminalCommand(allow: false)
+
+        model.requestTerminalCommand("mkdir build", execution: execution) { _ in }
+        XCTAssertEqual(try XCTUnwrap(model.pendingTerminalCommand).risk.level, .medium)
+        model.respondTerminalCommand(allow: false)
+
+        model.requestTerminalCommand("rm -rf build", execution: execution) { _ in }
+        let destructive = try XCTUnwrap(model.pendingTerminalCommand)
+        XCTAssertEqual(destructive.risk.level, .high)
+        XCTAssertTrue(destructive.risk.reasons.contains("删除操作"))
+        model.respondTerminalCommand(allow: false)
+    }
+
+    /// 审批结果携带目标快照：sessionID / label / directory / 命令摘要一样不少。
+    func testTerminalApprovalFreezesExecutionTarget() throws {
+        let model = ConversationModel()
+        let sessionID = UUID()
+        let execution = CommandExecutionTarget(sessionID: sessionID,
+                                               label: "deploy@box",
+                                               directory: "/srv/app",
+                                               isRemote: true)
+        var decision: TerminalCommandDecision?
+        model.requestTerminalCommand("./deploy.sh", execution: execution) { decision = $0 }
+
+        model.respondTerminalCommand(allow: true)
+        guard case .allow(let approval) = decision else {
+            return XCTFail("允许必须带回执行记录")
+        }
+        XCTAssertEqual(approval.target, execution)
+        XCTAssertEqual(approval.target.sessionID, sessionID)
+        XCTAssertEqual(approval.target.directory, "/srv/app")
+        XCTAssertEqual(approval.commandDigest, CommandDigest.of("./deploy.sh"))
+    }
+
+    /// 两条审批通道共用一条队列：总数、先后顺序、处理结果留痕。
+    func testUnifiedApprovalQueueCountsBothChannels() async throws {
+        let model = ConversationModel()
+        model.policyMode = .strict
+
+        let broker = PermissionBroker(answerer: model.makeAnswerer())
+        let answerTask = Task { @MainActor in
+            try? await broker.handleServerRequest(
+                method: AcpMethod.requestPermission,
+                params: try JSONEncoder.acp.encode(permissionParams(toolCallId: "tc-1"))
+            )
+        }
+        try await waitUntil { model.pendingApprovalCount == 1 }
+        XCTAssertEqual(model.pendingApprovalCount, 1)
+        let head = try XCTUnwrap(model.headApproval)
+        guard case .permission = head else {
+            return XCTFail("ACP 审批应先到队首")
+        }
+
+        model.requestTerminalCommand("ls -la", execution: CommandExecutionTarget(
+            sessionID: UUID(), label: "本地", directory: "/tmp", isRemote: false
+        )) { _ in }
+        XCTAssertEqual(model.pendingApprovalCount, 2, "两条通道必须合并计数")
+        XCTAssertEqual(model.pendingApprovalCountBehindHead, 1)
+        let tail = try XCTUnwrap(model.pendingApprovals.last)
+        guard case .terminal = tail else {
+            return XCTFail("终端审批排在 ACP 之后")
+        }
+
+        model.respond(.reject())
+        _ = await answerTask.value
+        XCTAssertEqual(model.pendingApprovalCount, 1)
+        XCTAssertTrue(model.rows.contains { $0.kind == .system && $0.text.contains("已拒绝本次工具调用") })
+
+        model.respondTerminalCommand(allow: false)
+        XCTAssertEqual(model.pendingApprovalCount, 0)
+        XCTAssertNil(model.headApproval)
+        XCTAssertTrue(model.rows.contains { $0.kind == .system && $0.text.contains("已拒绝：命令未执行") })
+    }
+
     // MARK: - helpers
 
-    private func permissionParams(toolCallId: String) -> PermissionRequestParams {
+    private func permissionParams(toolCallId: String?) -> PermissionRequestParams {
         PermissionRequestParams(
             sessionId: "s1",
             toolCall: ToolCall(toolCallId: toolCallId),

@@ -94,6 +94,54 @@ final class SessionManagerTests: XCTestCase {
         XCTAssertEqual(captured, "")
     }
 
+    // MARK: - 审批目标绑定（批准 → 注入之间不跟活跃会话走）
+
+    /// 执行目标带会话 id：切换活跃标签不影响已批准目标的有效性。
+    func testExecutionTargetCarriesSessionIDAndSurvivesActivationSwitch() {
+        let manager = makeManager()
+        let localTarget = manager.commandExecutionTarget
+        XCTAssertEqual(localTarget.sessionID, manager.sessions[0].id)
+
+        manager.openSSHSession(target: target, label: "deploy@10.0.0.5",
+                               root: FileManager.default.homeDirectoryForCurrentUser)
+        XCTAssertNotEqual(manager.activeSessionID, localTarget.sessionID)
+        XCTAssertEqual(manager.validateExecutionTarget(localTarget), .valid,
+                       "批准的是本地会话，切到 SSH 后这条批准仍然只指向本地")
+    }
+
+    /// 同一会话内执行目录在审批后变了 → 目标漂移，注入前必须失败。
+    func testTargetDriftAfterRemoteDirectoryChangeIsRejected() {
+        let manager = makeManager()
+        let ssh = manager.openSSHSession(target: target, label: "deploy@10.0.0.5",
+                                         root: FileManager.default.homeDirectoryForCurrentUser,
+                                         remoteDirectory: "/srv/app")
+        let approved = manager.commandExecutionTarget
+        XCTAssertEqual(approved.sessionID, ssh.id)
+
+        ssh.setRemoteWorkingDirectory("/srv/other")
+        guard case .targetMismatch(let expected, let actual) = manager.validateExecutionTarget(approved) else {
+            return XCTFail("远程执行目录变了，已批准目标必须判为漂移")
+        }
+        XCTAssertEqual(expected.directory, "/srv/app")
+        XCTAssertEqual(actual.directory, "/srv/other")
+    }
+
+    /// 会话被关闭 → 已批准目标失效，绝不换一条会话执行。
+    func testClosedSessionMakesApprovedTargetInvalid() {
+        let manager = makeManager()
+        let ssh = manager.openSSHSession(target: target, label: "deploy@10.0.0.5",
+                                         root: FileManager.default.homeDirectoryForCurrentUser)
+        let approved = manager.commandExecutionTarget
+
+        manager.close(ssh.id)
+        XCTAssertEqual(manager.validateExecutionTarget(approved), .sessionClosed)
+
+        var captured: String?
+        let status = manager.runCommandCaptured("ls", in: approved) { captured = $0 }
+        XCTAssertEqual(status, .sessionClosed)
+        XCTAssertNil(captured, "目标失效时不允许注入，连 fail-fast 回调都不该发生")
+    }
+
     // MARK: - 终端现场（上次开着哪些机器）
 
     private func makePersistingManager(at url: URL) -> SessionManager {

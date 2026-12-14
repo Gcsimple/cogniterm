@@ -99,4 +99,47 @@ final class PolicyEngineTests: XCTestCase {
         XCTAssertTrue(result.tags.contains(.outsideWorkspace))
         XCTAssertTrue(result.needsHumanApproval)
     }
+
+    // MARK: - 三档风险（审批卡展示用）
+
+    func testRiskLevelLowForReadOnlyCommand() {
+        let result = RiskEvaluator.assess(.init(tool: "bash", command: "git status",
+                                                cwd: "/Users/me/ws", workspaceRoot: "/Users/me/ws"))
+        XCTAssertEqual(result.level, .low)
+        XCTAssertFalse(result.needsHumanApproval)
+    }
+
+    func testRiskLevelMediumForWritesAndNetwork() {
+        let mkdir = RiskEvaluator.assess(.init(tool: "bash", command: "mkdir build",
+                                               cwd: "/Users/me/ws", workspaceRoot: "/Users/me/ws"))
+        XCTAssertEqual(mkdir.level, .medium)
+
+        let curl = RiskEvaluator.assess(.init(tool: "bash", command: "curl https://example.com",
+                                              workspaceRoot: "/Users/me/ws"))
+        XCTAssertEqual(curl.level, .medium)
+
+        // 越界读取也算中风险：需要人确认，但不属于不可逆的那四类。
+        let outside = RiskEvaluator.assess(.init(tool: "bash", command: "cat /etc/hosts",
+                                                 workspaceRoot: "/Users/me/ws"))
+        XCTAssertEqual(outside.level, .medium)
+    }
+
+    func testRiskLevelHighForDestructiveOrUnparseableCommands() {
+        let rm = RiskEvaluator.assess(.init(tool: "bash", command: "rm -rf build",
+                                            workspaceRoot: "/Users/me/ws"))
+        XCTAssertEqual(rm.level, .high)
+
+        let sudo = RiskEvaluator.assess(.init(tool: "bash", command: "sudo rm -rf /tmp/x",
+                                              workspaceRoot: "/Users/me/ws"))
+        XCTAssertEqual(sudo.level, .high)
+
+        let push = RiskEvaluator.assess(.init(tool: "bash", command: "git push origin main",
+                                              workspaceRoot: "/Users/me/ws"))
+        XCTAssertEqual(push.level, .high)
+
+        // 复合命令无法逐段判定 → 按高风险处理（fail-closed）。
+        let compound = RiskEvaluator.assess(.init(tool: "bash", command: "echo a && echo b",
+                                                  workspaceRoot: "/Users/me/ws"))
+        XCTAssertEqual(compound.level, .high)
+    }
 }

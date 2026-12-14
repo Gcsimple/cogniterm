@@ -450,7 +450,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// （nil = 远程登录目录）。注意它**不是** `workspaceRoot`：远程会话下
     /// `workspaceRoot` 依然指向本地文件域，两者故意分开。
     var commandExecutionTarget: CommandExecutionTarget {
-        CommandExecutionTarget(label: label,
+        CommandExecutionTarget(sessionID: id,
+                               label: label,
                                directory: commandWorkingDirectory,
                                isRemote: kind == .ssh)
     }

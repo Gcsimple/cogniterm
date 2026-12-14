@@ -164,6 +164,43 @@ final class TerminalMCPServerTests: XCTestCase {
         XCTAssertTrue(executor.commands.isEmpty, "没审批过就不能执行")
     }
 
+    /// 审批后目标漂移（用户切了标签 / 改了远程目录）：不允许"就近"注入到
+    /// 当前活跃会话，而是 fail-closed 并把明确错误回给模型。
+    func testApprovalTargetDriftFailsClosed() async throws {
+        try await startServer()
+        // gate 不自动应答：先让审批挂住，模拟"审批过程中用户切走了"。
+        let request = Task { try await post(toolsCall(id: 14, arguments: ["command": "ls"])) }
+        try await waitUntil { self.gate.pendingExecution != nil }
+        let approved = try XCTUnwrap(gate.pendingExecution)
+        XCTAssertNotNil(approved.sessionID, "审批目标必须带会话 id，否则注入时无从定位")
+
+        executor.target = CommandExecutionTarget(sessionID: UUID(), label: "deploy@box",
+                                                 directory: "/srv/app", isRemote: true)
+        gate.decide(true)
+
+        let response = try await request.value
+        let result = try XCTUnwrap(response["result"] as? [String: Any])
+        XCTAssertEqual(result["isError"] as? Bool, true)
+        let text = (try XCTUnwrap(result["content"] as? [[String: Any]]).first?["text"] as? String) ?? ""
+        XCTAssertTrue(text.contains("目标已变化"), "要明确说目标变了：\(text)")
+        XCTAssertTrue(text.contains("没有执行"), "fail-closed 语义要说清：\(text)")
+        XCTAssertTrue(executor.commands.isEmpty, "目标不一致时一条命令都不能注入")
+    }
+
+    /// 批准时绑定的会话在注入前被关闭：明确失败，不换会话执行。
+    func testClosedTargetSessionFailsClosed() async throws {
+        try await startServer()
+        gate.autoDecision = .allow
+        executor.forcedValidation = .sessionClosed
+
+        let response = try await post(toolsCall(id: 15, arguments: ["command": "ls"]))
+        let result = try XCTUnwrap(response["result"] as? [String: Any])
+        XCTAssertEqual(result["isError"] as? Bool, true)
+        let text = (try XCTUnwrap(result["content"] as? [[String: Any]]).first?["text"] as? String) ?? ""
+        XCTAssertTrue(text.contains("会话已关闭"), "要明确说会话没了：\(text)")
+        XCTAssertTrue(executor.commands.isEmpty)
+    }
+
     /// 串行：第一条没收敛前，第二条不注入（PTY 一次一条命令）。
     func testQueueSerializesCommands() async throws {
         try await startServer()
@@ -291,30 +328,64 @@ final class TerminalMCPServerTests: XCTestCase {
 /// 或按 autoDecision 立即答复。记录取消次数。
 @MainActor
 private final class FakeTerminalGate: TerminalCommandGate {
-    var autoDecision: TerminalCommandDecision?
+    enum AutoDecision { case allow, reject }
+    var autoDecision: AutoDecision?
     private(set) var pendingCommand: String?
     private(set) var pendingTarget: String?
+    private(set) var pendingExecution: CommandExecutionTarget?
     private(set) var cancelCount = 0
     private var completion: ((TerminalCommandDecision) -> Void)?
 
     func requestTerminalCommand(_ command: String,
                                 target: String?,
                                 completion: @escaping (TerminalCommandDecision) -> Void) {
+        requestTerminalCommand(
+            command,
+            execution: CommandExecutionTarget(sessionID: nil,
+                                              label: target ?? "本地",
+                                              directory: nil,
+                                              isRemote: false),
+            completion: completion
+        )
+    }
+
+    func requestTerminalCommand(_ command: String,
+                                execution: CommandExecutionTarget,
+                                completion: @escaping (TerminalCommandDecision) -> Void) {
         pendingCommand = command
-        pendingTarget = target
+        pendingTarget = execution.label
+        pendingExecution = execution
         self.completion = completion
         if let autoDecision {
-            self.completion = nil
-            pendingCommand = nil
-            pendingTarget = nil
-            completion(autoDecision)
+            clearPending()
+            completion(autoDecision == .allow
+                       ? .allow(TerminalCommandApproval(command: command, target: execution))
+                       : .reject)
         }
+    }
+
+    /// 挂起后手动答复（模拟用户点了允许/拒绝）。
+    func decide(_ allow: Bool) {
+        guard let completion, let command = pendingCommand, let execution = pendingExecution else { return }
+        clearPending()
+        completion(allow
+                   ? .allow(TerminalCommandApproval(command: command, target: execution))
+                   : .reject)
     }
 
     func cancelTerminalCommandRequest() {
         cancelCount += 1
         completion = nil
         pendingCommand = nil
+        pendingTarget = nil
+        pendingExecution = nil
+    }
+
+    private func clearPending() {
+        completion = nil
+        pendingCommand = nil
+        pendingTarget = nil
+        pendingExecution = nil
     }
 }
 
@@ -328,6 +399,39 @@ private final class FakeTerminalExecutor: TerminalCommandExecutor {
     var holdCaptures = false
     private(set) var commands: [String] = []
     private var heldCapture: (@MainActor (String) -> Void)?
+
+    /// 当前执行目标。测试改它来模拟"审批后用户切了会话 / 改了远程目录"。
+    var target = CommandExecutionTarget(sessionID: UUID(), label: "本地",
+                                        directory: "/tmp/ws", isRemote: false)
+    /// 强制返回某种校验结果（模拟会话被关闭）。
+    var forcedValidation: ExecutionTargetStatus?
+
+    var commandExecutionTarget: CommandExecutionTarget { target }
+
+    func validateExecutionTarget(_ target: CommandExecutionTarget) -> ExecutionTargetStatus {
+        if let forcedValidation { return forcedValidation }
+        guard commandExecutionTarget == target else {
+            return .targetMismatch(expected: target, actual: commandExecutionTarget)
+        }
+        return .valid
+    }
+
+    func isTerminalReady(for target: CommandExecutionTarget) -> Bool {
+        validateExecutionTarget(target) == .valid && isTerminalReady
+    }
+
+    func isCapturingCommand(for target: CommandExecutionTarget) -> Bool {
+        isCapturingCommand
+    }
+
+    func runCommandCaptured(_ command: String,
+                            in target: CommandExecutionTarget,
+                            onCapture: @escaping @MainActor (String) -> Void) -> ExecutionTargetStatus {
+        let status = validateExecutionTarget(target)
+        guard status == .valid else { return status }
+        runCommandCaptured(command, onCapture: onCapture)
+        return .valid
+    }
 
     func runCommandCaptured(_ command: String, onCapture: @escaping @MainActor (String) -> Void) {
         commands.append(command)

@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import CryptoKit
 import AcpClient
 
 // MARK: - 工具描述（模型可见面）
@@ -74,20 +75,38 @@ enum TerminalMCP {
 
 /// 一条命令将要注入的**执行目标**：哪台机器、哪个目录。
 ///
-/// 为什么要三样一起传，而不是只传一个展示名：SSH 会话里「命令跑在哪台机器」
+/// 为什么要这些字段一起传，而不是只传一个展示名：SSH 会话里「命令跑在哪台机器」
 /// 和「跑在哪个目录」是两个独立的信息，审批卡和 agent 都需要它们；而风险判定
 /// 更需要知道 `directory` 该按本地规则（越界检查）还是远端规则（不做本地越界
 /// 判定）来算——远程的 `/opt/app` 用本地 workspaceRoot 去比，永远判越界。
 struct CommandExecutionTarget: Equatable, Sendable {
+    /// 会话身份：审批与注入之间**唯一的定位键**。
+    ///
+    /// 旧实现审批时只记展示名，注入时再取「当前活跃会话」——用户批准本地后
+    /// 切到 SSH，命令就落到了远程。这里记下批准那一刻的会话 id，注入时按 id
+    /// 查找并核对 label / directory，找不到或对不上就 fail-closed。
+    /// nil = 没有执行平面（旧测试 fake）；这种目标不会被 App 真正注入。
+    var sessionID: UUID?
     /// 展示名：「本地」/「user@host」。
     var label: String
     /// 命令实际落地的目录。nil = 未知（远程未指定时表示登录目录）。
     var directory: String?
     var isRemote: Bool
 
+    /// 显式给出默认 sessionID，旧调用点（纯展示场景）不用改。
+    init(sessionID: UUID? = nil, label: String, directory: String?, isRemote: Bool) {
+        self.sessionID = sessionID
+        self.label = label
+        self.directory = directory
+        self.isRemote = isRemote
+    }
+
     /// 默认值给本地：没有执行平面时（比如 server 还没接上）宁可显示「本地」，
     /// 也不显示一个含糊的空标注——用户看到的每一处都必须能对应到一台机器。
-    static let localDefault = CommandExecutionTarget(label: "本地", directory: nil, isRemote: false)
+    static let localDefault = CommandExecutionTarget(sessionID: nil,
+                                                     label: "本地",
+                                                     directory: nil,
+                                                     isRemote: false)
 
     /// 审批卡上的一行摘要：`user@host:/opt/app`。
     var summary: String {
@@ -128,9 +147,54 @@ extension TerminalCommandGate {
     }
 }
 
-enum TerminalCommandDecision {
-    case allow
+enum TerminalCommandDecision: Equatable {
+    /// 允许执行。载荷是**审批那一刻冻结**的执行记录：命令文本、目标会话、
+    /// 命令摘要三样一起返回，服务端只能按它注入，不能再去取"当前活跃会话"。
+    case allow(TerminalCommandApproval)
     case reject
+}
+
+/// 一次已批准的终端命令。
+///
+/// 这是审批通道与执行平面之间唯一的契约：目标（sessionID + 展示名 + 目录）
+/// 与命令摘要在批准时定格，之后用户怎么切会话都不影响这份记录。注入前服务端
+/// 会重新核对；目标漂移或会话关闭时拒绝执行，而不是"就近找一条会话"。
+struct TerminalCommandApproval: Equatable, Sendable {
+    let command: String
+    let target: CommandExecutionTarget
+    /// 命令文本的短摘要（SHA-256 前 16 个十六进制字符），用于卡片展示与
+    /// 注入前一致性核对——避免审批的是 A、注入的是 B。
+    let commandDigest: String
+
+    init(command: String, target: CommandExecutionTarget) {
+        self.command = command
+        self.target = target
+        self.commandDigest = CommandDigest.of(command)
+    }
+
+    /// 注入前核对：要执行的命令必须与用户批准的那一条逐字一致。
+    func authorizes(_ command: String) -> Bool {
+        commandDigest == CommandDigest.of(command)
+    }
+}
+
+enum CommandDigest {
+    /// 稳定、可展示的命令指纹。用 SHA-256 而不是 `hashValue`：后者每个进程
+    /// 随机加盐，写进日志/卡片后换一次启动就对不上，失去"核对"的意义。
+    static func of(_ command: String) -> String {
+        let digest = SHA256.hash(data: Data(command.utf8))
+        return String(digest.map { String(format: "%02x", $0) }.joined().prefix(16))
+    }
+}
+
+/// 批准目标在注入前是否仍然有效。
+enum ExecutionTargetStatus: Equatable {
+    /// 目标会话仍在，且 label / directory 与批准时一致。
+    case valid
+    /// 会话已关闭（标签被关掉了）。
+    case sessionClosed
+    /// 目标漂移：同一个会话，但展示名或执行目录在审批之后变了。
+    case targetMismatch(expected: CommandExecutionTarget, actual: CommandExecutionTarget)
 }
 
 /// 命令执行平面（TerminalSession / SessionManager）。
@@ -147,14 +211,58 @@ protocol TerminalCommandExecutor: AnyObject {
     /// 注入命令执行，收敛后回调剥净 ANSI、截断过的输出。回调必达
     /// （静默 3 秒启发式 + 5 分钟硬超时，见 TerminalSession.runCommandCaptured）。
     func runCommandCaptured(_ command: String, onCapture: @escaping @MainActor (String) -> Void)
+
+    /// 批准目标是否仍然有效（会话在、label/directory 没变）。
+    func validateExecutionTarget(_ target: CommandExecutionTarget) -> ExecutionTargetStatus
+    /// 绑定目标是否就绪 / 正忙。按 id 查会话，不看"当前活跃会话"。
+    func isTerminalReady(for target: CommandExecutionTarget) -> Bool
+    func isCapturingCommand(for target: CommandExecutionTarget) -> Bool
+    /// 按批准目标注入。目标失配/关闭时不注入，返回对应状态。
+    @discardableResult
+    func runCommandCaptured(_ command: String,
+                            in target: CommandExecutionTarget,
+                            onCapture: @escaping @MainActor (String) -> Void) -> ExecutionTargetStatus
 }
 
 extension TerminalCommandExecutor {
     /// 旧 fake 只提供 `commandTargetDescription`，按本地目标兜底。
     var commandExecutionTarget: CommandExecutionTarget {
-        CommandExecutionTarget(label: commandTargetDescription,
+        CommandExecutionTarget(sessionID: nil,
+                               label: commandTargetDescription,
                                directory: nil,
                                isRemote: false)
+    }
+
+    /// 旧 fake 没有会话身份：只对带 sessionID 的目标做严格比对。
+    /// 真实执行平面（SessionManager）会覆盖它，按 id 查会话。
+    func validateExecutionTarget(_ target: CommandExecutionTarget) -> ExecutionTargetStatus {
+        guard target.sessionID != nil else { return .valid }
+        let current = commandExecutionTarget
+        guard current == target else {
+            return .targetMismatch(expected: target, actual: current)
+        }
+        return .valid
+    }
+
+    func isTerminalReady(for target: CommandExecutionTarget) -> Bool {
+        switch validateExecutionTarget(target) {
+        case .valid: return isTerminalReady
+        case .sessionClosed, .targetMismatch(_, _): return false
+        }
+    }
+
+    func isCapturingCommand(for target: CommandExecutionTarget) -> Bool {
+        isCapturingCommand
+    }
+
+    @discardableResult
+    func runCommandCaptured(_ command: String,
+                            in target: CommandExecutionTarget,
+                            onCapture: @escaping @MainActor (String) -> Void) -> ExecutionTargetStatus {
+        let status = validateExecutionTarget(target)
+        guard status == .valid else { return status }
+        runCommandCaptured(command, onCapture: onCapture)
+        return .valid
     }
 }
 
@@ -239,6 +347,10 @@ final class TerminalMCPServer: ObservableObject {
     /// 迟到的输出（超过 55s 窗口才收敛的命令）回喂给 agent 的通道。
     /// 由 MainSplitView 设置（它持有 sidecar 会话）。
     var onLateOutput: (@MainActor (String, String) -> Void)?
+    /// 审批/注入阶段的结果旁路：目标漂移、会话关闭这类 **App 侧否决**必须
+    /// 在对话流留痕，否则用户只看到"我点了允许，命令却没跑"。
+    /// 由 MainSplitView 接到 `conversation.appendSystem`。
+    var onNotice: (@MainActor (String) -> Void)?
 
     // MARK: 可观测状态
 
@@ -400,6 +512,7 @@ final class TerminalMCPServer: ObservableObject {
     private func process(call: QueuedCall) async {
         // ── Phase 1：审批 ──
         guard let gate else {
+            notice("终端命令未执行：审批门未配置（App 内部错误）")
             respond(call, .failure("审批门未配置（App 内部错误），命令未执行"))
             await yieldUntilIdle()
             return
@@ -408,12 +521,12 @@ final class TerminalMCPServer: ObservableObject {
         // 执行目标在**审批之前**取一次：它决定审批卡上写哪台机器/哪个目录，
         // 也决定风险判定按本地还是远端规则算。审批期间用户切了标签的话，
         // 这里记下的目标就是"用户当时批准的那个"，不会被后续切换改写。
-        // （命令注入仍走活跃会话，见 SessionManager——这条差异另案处理。）
         let execution = executor?.commandExecutionTarget ?? .localDefault
         let gateOutcome = await awaitGate(call.command,
                                           execution: execution,
                                           timeout: gateBudget)
         if call.resolved { await yieldUntilIdle(); return }
+        var approvedTarget = execution
         switch gateOutcome {
         case .reject:
             respond(call, .failure("用户拒绝了这条命令，没有执行。请换一种方式完成用户的请求，或询问用户原因。"))
@@ -424,18 +537,41 @@ final class TerminalMCPServer: ObservableObject {
             respond(call, .failure("用户未在时限内审批（审批卡已关闭），命令没有执行。"))
             await yieldUntilIdle()
             return
-        case .allow:
-            break
+        case .allow(let approval):
+            // 审批结果是唯一凭据：目标与命令摘要都必须和本次请求对得上。
+            // 对不上说明审批门串了请求，宁可失败也不执行。
+            guard approval.target == execution, approval.authorizes(call.command) else {
+                let message = "审批记录与本次命令不一致（目标或命令摘要不符），命令没有执行。请重新审批。"
+                notice("终端命令未执行：\(message)")
+                respond(call, .failure(message))
+                await yieldUntilIdle()
+                return
+            }
+            approvedTarget = approval.target
         }
 
-        // ── Phase 2：等终端就绪且空闲 ──
+        // ── Phase 2：确认**绑定的会话**仍在、且就绪空闲 ──
         guard let executor else {
+            notice("终端命令未执行：执行平面未配置（App 内部错误）")
             respond(call, .failure("执行平面未配置（App 内部错误），命令未执行"))
             await yieldUntilIdle()
             return
         }
-        while !executor.isTerminalReady || executor.isCapturingCommand {
+        while true {
+            let status = executor.validateExecutionTarget(approvedTarget)
+            guard status == .valid else {
+                let message = Self.targetFailureMessage(status)
+                notice("终端命令未执行：\(message)")
+                respond(call, .failure(message))
+                await yieldUntilIdle()
+                return
+            }
+            if executor.isTerminalReady(for: approvedTarget),
+               !executor.isCapturingCommand(for: approvedTarget) {
+                break
+            }
             if call.remaining - deadlineMargin <= 0 || call.resolved {
+                notice("终端命令未执行：等待终端就绪超时（\(approvedTarget.summary)）")
                 respond(call, .failure("等待终端就绪超时，命令没有执行。"))
                 await yieldUntilIdle()
                 return
@@ -443,9 +579,10 @@ final class TerminalMCPServer: ObservableObject {
             try? await Task.sleep(for: idlePollInterval)
         }
 
-        // ── Phase 3：注入 PTY，与软 deadline 赛跑 ──
+        // ── Phase 3：注入绑定目标的 PTY，与软 deadline 赛跑 ──
         let output = await raceCapture(
             call.command,
+            execution: approvedTarget,
             executor: executor,
             timeout: call.remaining - deadlineMargin,
             // 超时抢跑之后才收敛的输出：不能进工具结果（dsh 已放弃等待），
@@ -456,15 +593,34 @@ final class TerminalMCPServer: ObservableObject {
         )
         switch output {
         case .captured(let text):
-            respond(call, .success(TerminalMCP.annotateExecution(text, for: execution)))
+            respond(call, .success(TerminalMCP.annotateExecution(text, for: approvedTarget)))
         case .timeout:
             respond(call, .success(TerminalMCP.annotateExecution(
                 "命令已开始在终端执行，但超过 55 秒未收敛（可能是长构建、tail -f 或交互式命令）。执行完毕后输出会以用户消息形式回喂给你；期间用户可以随时在终端里 Ctrl-C。",
-                for: execution)))
+                for: approvedTarget)))
         case .failed(let message):
+            respond(call, .failure(message))
+        case .targetUnavailable(let message):
+            notice("终端命令未执行：\(message)")
             respond(call, .failure(message))
         }
         await yieldUntilIdle()
+    }
+
+    /// 目标失效时给模型/用户的明确措辞（fail-closed，不猜、不换会话）。
+    static func targetFailureMessage(_ status: ExecutionTargetStatus) -> String {
+        switch status {
+        case .valid:
+            return ""
+        case .sessionClosed:
+            return "审批绑定的终端会话已关闭，命令没有执行。请重新发起请求并审批。"
+        case .targetMismatch(let expected, let actual):
+            return "审批绑定的执行目标已变化（批准时：\(expected.summary)；当前：\(actual.summary)），命令没有执行。请重新审批。"
+        }
+    }
+
+    private func notice(_ text: String) {
+        onNotice?(text)
     }
 
     private func respond(_ call: QueuedCall, _ result: McpToolResult) {
@@ -476,7 +632,7 @@ final class TerminalMCPServer: ObservableObject {
     // MARK: 审批等待
 
     private enum GateOutcome {
-        case allow
+        case allow(TerminalCommandApproval)
         case reject
         case timeout
     }
@@ -498,7 +654,10 @@ final class TerminalMCPServer: ObservableObject {
                     return
                 }
                 self.gate?.requestTerminalCommand(command, execution: execution) { decision in
-                    box.resume(decision == .allow ? .allow : .reject)
+                    switch decision {
+                    case .allow(let approval): box.resume(.allow(approval))
+                    case .reject: box.resume(.reject)
+                    }
                 }
             }
             Task {
@@ -514,9 +673,12 @@ final class TerminalMCPServer: ObservableObject {
         case captured(String)
         case timeout
         case failed(String)
+        /// 批准目标在注入前失效（会话关闭 / 目标漂移）。
+        case targetUnavailable(String)
     }
 
     private func raceCapture(_ command: String,
+                             execution: CommandExecutionTarget,
                              executor: TerminalCommandExecutor,
                              timeout: TimeInterval,
                              onLateCapture: @escaping @MainActor (String) -> Void) async -> CaptureOutcome {
@@ -525,21 +687,21 @@ final class TerminalMCPServer: ObservableObject {
         // 而长命令的 onCapture 可能几分钟后才来）。
         return await withCheckedContinuation { (continuation: CheckedContinuation<CaptureOutcome, Never>) in
             let box = OnceResume(continuation)
-            Task { @MainActor [weak self] in
-                guard let self else {
-                    box.resume(.failed("server 已释放"))
-                    return
-                }
-                self.executor?.runCommandCaptured(command) { output in
-                    // 超时已抢跑 → 这次 resume 是迟到者：输出转 relay。
-                    if !box.resume(.captured(output)) {
-                        onLateCapture(output)
-                    }
+            // 校验与注入在同一拍完成：中间不 await，用户没有机会在这两步之间切换标签。
+            let status = executor.runCommandCaptured(command, in: execution) { output in
+                // 超时已抢跑 → 这次 resume 是迟到者：输出转 relay。
+                if !box.resume(.captured(output)) {
+                    onLateCapture(output)
                 }
             }
-            Task {
-                try? await Task.sleep(for: .seconds(timeout))
-                box.resume(.timeout)
+            switch status {
+            case .valid:
+                Task {
+                    try? await Task.sleep(for: .seconds(timeout))
+                    box.resume(.timeout)
+                }
+            case .sessionClosed, .targetMismatch(_, _):
+                box.resume(.targetUnavailable(Self.targetFailureMessage(status)))
             }
         }
     }
