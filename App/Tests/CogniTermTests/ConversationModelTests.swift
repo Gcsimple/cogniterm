@@ -224,6 +224,27 @@ final class ConversationModelTests: XCTestCase {
         XCTAssertNil(model.pendingTerminalCommand)
     }
 
+    /// 崩溃重启的 resume 恢复：作废死连接上的审批，但**保留**轨迹。
+    ///
+    /// 旧实现只有 beginSession 一条路径能清审批，而它同时清空对话流——重连恢复时
+    /// 要么丢历史，要么让审批卡挂在一个永远不会应答的连接上（PermissionBroker
+    /// 的串行链会从此堵死）。
+    func testDiscardPendingApprovalsKeepsTranscript() throws {
+        let model = ConversationModel()
+        model.appendUser("崩溃前的问题")
+        var decision: TerminalCommandDecision?
+        model.requestTerminalCommand("ls -la", target: "本地") { decision = $0 }
+        XCTAssertNotNil(model.pendingTerminalCommand)
+
+        model.discardPendingApprovals(reason: "连接已重建，未处理的审批")
+
+        XCTAssertEqual(decision, .reject, "死连接上的审批必须 fail-closed 了结")
+        XCTAssertNil(model.pendingTerminalCommand)
+        XCTAssertTrue(model.rows.contains { $0.kind == .user && $0.text == "崩溃前的问题" },
+                      "重连恢复不能清掉轨迹")
+        XCTAssertTrue(model.rows.contains { $0.kind == .system && $0.text.contains("已作废") })
+    }
+
     // MARK: - 审批目标绑定 / 统一队列 / 风险标签
 
     /// 缺 toolCallId：即使 tracker 里有"最近一次匹配规则的命令"，也绝不自动放行，

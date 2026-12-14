@@ -119,7 +119,7 @@ struct SettingsView: View {
                     saveSettings()
                     Task { await reconnect() }
                 }
-                .disabled(sidecar.status == .starting)
+                .disabled(sidecar.status == .starting || sidecar.status == .restarting)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -188,11 +188,15 @@ struct SettingsView: View {
     }
 
     /// 停后用新设置重启 sidecar（沙箱/遥测在启动参数里生效）。
+    ///
+    /// 走 SidecarService.reconnect：重建窗口内到达的消息会排队、重连后按序发出，
+    /// 而不是撞上 stopped 被丢掉。没有可用凭据时仍走 bootstrap，保留「稍后设置」
+    /// 不再自动弹引导的既有语义。
     private func reconnect() async {
-        await sidecar.stop()
         if sidecar.canStart {
-            await sidecar.start()
+            await sidecar.reconnect()
         } else {
+            await sidecar.stop()
             await sidecar.bootstrap()
         }
     }

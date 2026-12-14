@@ -97,6 +97,27 @@ struct ComposerView: View {
                 .padding(.bottom, 4)
             }
 
+            // 排队状态要可见：单飞 + 重启窗口排队后，用户必须知道"发出去了，
+            // 但还在等前面的轮次/等重连"，而不是以为消息丢了。
+            if let notice = queueNotice {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "text.append")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(notice)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if sidecar.queuedPromptCount > 0 {
+                        Button("清空排队") { sidecar.clearQueuedPrompts() }
+                            .controlSize(.small)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 4)
+            }
+
             if let usage = conversation.usage {
                 HStack {
                     Spacer()
@@ -112,19 +133,38 @@ struct ComposerView: View {
     }
 
     private var canSend: Bool {
-        if case .ready = sidecar.status { return true }
-        return false
+        // 启动/重连窗口也接受输入：消息会进队列，连接就绪后自动发出。
+        sidecar.acceptsPrompt
+    }
+
+    /// 排队提示：有排队就报数量；启动/重连窗口即使还没排队也说清"现在发会排队"。
+    private var queueNotice: String? {
+        if sidecar.queuedPromptCount > 0 {
+            switch sidecar.status {
+            case .failed, .needsKey, .stopped:
+                // 连接不可用时队列不会自己发出，别让用户误以为马上会送达。
+                return "排队中 \(sidecar.queuedPromptCount) 条：连接恢复后才会发送，也可以先清空。"
+            default:
+                return "排队中 \(sidecar.queuedPromptCount) 条：当前轮次结束后按顺序发送。"
+            }
+        }
+        switch sidecar.status {
+        case .starting:
+            return "agent 正在启动，现在发送的消息会先排队，启动完成后发出。"
+        case .restarting:
+            return "连接中断，正在自动重连；现在发送的消息会排队，重连完成后发出。"
+        default:
+            return nil
+        }
     }
 
     /// 禁用原因：一句人话 + 对应的下一步动作（由界面上的按钮承接）。
     private var disabledReason: String? {
         switch sidecar.status {
-        case .ready:
+        case .ready, .starting, .restarting:
             return nil
         case .needsKey:
             return "未配置模型：填入 API Key 或选择自定义端点后才能发送。"
-        case .starting:
-            return "正在启动 agent，稍候即可发送。"
         case .stopped:
             return "agent 未连接：先连接再发送。"
         case .failed:
@@ -132,11 +172,11 @@ struct ComposerView: View {
         }
     }
 
-    /// 失败 / 未连接时提供重试入口；启动中与已就绪不需要。
+    /// 失败 / 未连接时提供重试入口；启动中、重连中与已就绪不需要。
     private var canRetry: Bool {
         switch sidecar.status {
         case .failed, .stopped: return true
-        case .ready, .starting, .needsKey: return false
+        case .ready, .starting, .restarting, .needsKey: return false
         }
     }
 
@@ -163,11 +203,12 @@ struct ComposerView: View {
             text = "终端输出（引用）：\n```\n\(quote)\n```\n\n\(text)"
             quoteStore.clear()
         }
-        guard canSend, !text.isEmpty, sidecar.sessionID != nil else { return }
+        guard canSend, !text.isEmpty else { return }
         draft = ""
         sending = true
 
-        // 发送逻辑统一收在 SidecarService.sendPrompt：示例任务走同一条路径。
+        // 发送逻辑统一收在 SidecarService.sendPrompt：示例任务与终端回喂走同一路径
+        //（含单飞与排队）。
         Task {
             await sidecar.sendPrompt(text)
             sending = false

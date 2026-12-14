@@ -1,8 +1,48 @@
 import Foundation
 import Combine
+import CryptoKit
 import AcpClient
 import Persistence
 import SessionLogReader
+
+/// 一条排队等待发送的 prompt。
+struct QueuedPrompt {
+    let id = UUID()
+    let text: String
+}
+
+/// 有界 FIFO prompt 队列。
+///
+/// 只负责**顺序与容量**；什么时候发送由 SidecarService 的泵决定——这样容量、
+/// 顺序这些纯逻辑可以单测，不需要拉起 node/dsh。
+struct PromptQueue {
+    private(set) var items: [QueuedPrompt] = []
+    let capacity: Int
+
+    init(capacity: Int) {
+        self.capacity = capacity
+    }
+
+    var count: Int { items.count }
+    var isEmpty: Bool { items.isEmpty }
+    var isFull: Bool { items.count >= capacity }
+
+    /// 入队；队列满时返回 false（调用方负责告诉用户"这条没发出"）。
+    mutating func enqueue(_ item: QueuedPrompt) -> Bool {
+        guard !isFull else { return false }
+        items.append(item)
+        return true
+    }
+
+    mutating func dequeue() -> QueuedPrompt? {
+        guard !items.isEmpty else { return nil }
+        return items.removeFirst()
+    }
+
+    mutating func removeAll() {
+        items.removeAll()
+    }
+}
 
 /// Sidecar 生命周期与 ACP 连接的 App 层服务。
 /// 真实模式：sandbox-exec(sidecar.sb) + node + dsh lib/bin.js --profile acp（--patch 关日志）。
@@ -15,6 +55,10 @@ final class SidecarService: ObservableObject {
     enum Status: Equatable {
         case stopped
         case starting
+        /// 连接断开后正在自动重连（同一个 sidecar 连接的重建，不是首次启动）。
+        /// 必须与 starting 分开：界面要能说清「不是第一次启动，是掉线后正在恢复」，
+        /// 而且这段时间绝不能显示「已连接」。
+        case restarting
         case ready
         case needsKey
         case failed(String)
@@ -23,6 +67,7 @@ final class SidecarService: ObservableObject {
             switch self {
             case .stopped: return "未连接"
             case .starting: return "启动中…"
+            case .restarting: return "正在重新连接…"
             case .ready: return "已连接"
             case .needsKey: return "需要配置模型（首次使用）"
             case .failed(let reason): return "连接失败：\(reason)"
@@ -62,6 +107,75 @@ final class SidecarService: ObservableObject {
     @Published var diagnostics: [String] = []
     /// 当前生效设置（start 时读）；改动后需重连才作用于 sidecar。
     @Published private(set) var settings: Settings = Settings()
+
+    // MARK: - prompt 单飞与排队
+    //
+    // 同一会话只允许一个在飞 prompt（dsh 的 session/prompt 是串行语义，并发发送
+    // 会让流式消息交错、轮次边界不可辨）。后续请求进有界队列，按到达顺序发送。
+
+    /// 队列上限。超过就明确拒绝（而不是无限吞下去）：用户至少要能看见"没发出去"。
+    nonisolated static let promptQueueLimit = 8
+
+    /// prompt 的宽松超时（秒）。长任务（跑测试 / 构建）本来就要几分钟，
+    /// 超时只用来兜住"连接假死"——触发时发 `session/cancel` 收回这一轮，
+    /// 把槽位让给队列，而不是让整个会话永远卡在 isWorking。
+    var promptTimeout: TimeInterval = 600
+
+    @Published private(set) var promptQueue = PromptQueue(capacity: SidecarService.promptQueueLimit)
+
+    var queuedPromptCount: Int { promptQueue.count }
+
+    /// 是否有 prompt 正在飞（单飞判定）。
+    var isPromptInFlight: Bool { activePrompt != nil }
+
+    private var promptTask: Task<Void, Never>?
+    private var activePrompt: QueuedPrompt?
+    /// 连接代次。stop()/重连时自增；在飞任务只在自己那一代里改状态，
+    /// 避免旧连接的迟到结果覆盖新连接。
+    private var promptGeneration = 0
+    /// 这条连接是否成功建立过会话（用于区分「首次启动」与「掉线恢复」）。
+    private var hasEstablishedSession = false
+    /// 用户/界面主动发起的重建（reconnect）：这段时间到达的 prompt 也排队，
+    /// 而不是撞上 .stopped 直接报错。
+    private var isReconnecting = false
+    /// 最近回喂过的终端输出指纹（有界 FIFO），用于去重。
+    private var terminalFeedbackKeys: [String] = []
+    nonisolated static let terminalFeedbackKeyLimit = 32
+
+    /// 当前是否接受新 prompt：就绪直接发；启动/重连窗口排队；未配置或失败明确拒绝。
+    var acceptsPrompt: Bool {
+        switch status {
+        case .ready, .starting, .restarting:
+            return true
+        case .stopped:
+            return isReconnecting
+        case .needsKey, .failed:
+            return false
+        }
+    }
+
+    /// supervisor 状态 → 界面状态的**全量**映射（纯函数，可测）。
+    ///
+    /// 关键约束：`running` 只代表「进程起来了」，不代表「会话接上了」。旧实现
+    /// 直接沿用 `.ready`，于是崩溃重启后界面仍显示已连接，用户发消息必然失败。
+    /// 这里 running 在握手完成前一律映射成 starting/restarting，由 establish()
+    /// 在 initialize + resume/new 成功之后显式置 ready。
+    ///
+    /// `hasSession` = 重启前是否已有会话（决定显示「启动中」还是「重连中」）。
+    nonisolated static func uiStatus(for state: SidecarState, hasSession: Bool) -> Status {
+        switch state {
+        case .idle, .stopped:
+            return .stopped
+        case .starting:
+            return .starting
+        case .restarting:
+            return .restarting
+        case .running:
+            return hasSession ? .restarting : .starting
+        case .failed:
+            return .failed("agent 后台进程反复退出，已停止重试")
+        }
+    }
 
     /// 在 start 前由界面注入。
     weak var conversation: ConversationModel?
@@ -330,9 +444,18 @@ final class SidecarService: ObservableObject {
     }
 
     /// 用当前设置重建连接（引导保存配置、或已连接时切换工作区后调用）。
+    ///
+    /// 标记 `isReconnecting`：重建窗口（stop 之后、ready 之前）到达的 prompt 会
+    /// 进队列，而不是撞上 .stopped 被直接拒绝。
     func reconnect() async {
+        isReconnecting = true
         await stop()
         await start()
+        isReconnecting = false
+        if !acceptsPrompt {
+            // 重连失败：排队消息不能无声地留在一个起不来的连接上。
+            discardQueuedPrompts(reason: "重连没有成功")
+        }
     }
 
     /// 设置变更（审批模式 / sidecar 沙箱 / 遥测 / 默认模型）。立即生效的部分同步到 UI，
@@ -569,11 +692,10 @@ final class SidecarService: ObservableObject {
         )
 
         let supervisor = SidecarSupervisor(config: config)
-        supervisor.onStateChange = { [weak self] state in
+        supervisor.onStateChange = { [weak self, weak supervisor] state in
             Task { @MainActor in
-                if state == .failed {
-                    self?.status = .failed("agent 后台进程反复退出，已停止重试")
-                }
+                guard let self, let supervisor, self.supervisor === supervisor else { return }
+                self.applySupervisorState(state)
             }
         }
         supervisor.onDiagnostic = { [weak self] line in
@@ -586,16 +708,40 @@ final class SidecarService: ObservableObject {
                 self?.diagnostics.append("[supervisor] sidecar 第 \(count) 次崩溃，退避重启")
             }
         }
+        // 首次启动与崩溃重启走**同一条**恢复路径：initialize → session/resume
+        // （首次没有旧会话则 session/new）。旧实现只在 start() 里握手，重启回来的
+        // 新 client 从未 initialize，SidecarService.client 还指着死连接。
+        supervisor.onReady = { [weak self] client in
+            guard let self else { return }
+            try await self.establish(client)
+        }
         self.supervisor = supervisor
         status = .starting
 
         do {
-            let startedClient = try await supervisor.start(serverHandler: broker)
-            self.client = startedClient
-            try await handshake(startedClient)
+            _ = try await supervisor.start(serverHandler: broker)
         } catch {
+            // establish 已经把具体原因写进 status；这里只兜底。
+            if case .failed = status { return }
             status = .failed("agent 启动失败：\(error)")
         }
+    }
+
+    /// supervisor 的状态变化 → 界面状态。
+    ///
+    /// `.running` 不再直接等于「已连接」：进程起来但会话还没接上时必须显示
+    /// 启动中/重连中（establish 成功后才置 ready）。`.failed` 保留 establish
+    /// 写下的**具体**原因，不被通用的「反复退出」覆盖。
+    private func applySupervisorState(_ state: SidecarState) {
+        if state == .failed {
+            if case .failed = status { return }
+            status = Self.uiStatus(for: state, hasSession: sessionID != nil)
+            diagnostics.append("[supervisor] 重试次数已用尽，停止自动重启")
+            return
+        }
+        // 握手完成后再到的 .starting/.running 通知不能把 ready 打回启动中。
+        if state == .running || state == .starting, status == .ready { return }
+        status = Self.uiStatus(for: state, hasSession: sessionID != nil)
     }
 
     /// 连接失败时给用户看的「原因」与「下一步」。
@@ -665,6 +811,8 @@ final class SidecarService: ObservableObject {
         lines.append("状态：\(status.label)")
         lines.append("工作区：\(workspaceRoot.path)")
         lines.append("演示模式：\(isDemoMode ? "是" : "否")")
+        if queuedPromptCount > 0 { lines.append("排队中的消息：\(queuedPromptCount) 条") }
+        if isPromptInFlight { lines.append("有一轮消息正在处理") }
         if isOnboardingDeferred { lines.append("引导：已选择稍后设置") }
         lines.append("诊断：")
         if diagnostics.isEmpty {
@@ -697,12 +845,18 @@ final class SidecarService: ObservableObject {
         let transport = LoopbackTransport()
         demoPeer = DemoPeer(transport: transport)
         let demoClient = DshAcpClient(transport: transport, toolCallTracker: conversation?.toolCalls)
-        client = demoClient
+
+        // 演示连接与之前的真实会话无关：清掉恢复标记，否则 establish 会拿旧
+        // sessionId 去 resume 一个演示对端（对端不认，界面还会显示旧会话号）。
+        hasEstablishedSession = false
+        sessionID = nil
 
         do {
             try await demoClient.start(serverHandler: broker)
-            try await handshake(demoClient)
+            // 与真实连接走同一条 establish：演示也要 initialize + session/new，
+            // 否则状态/选项集/通知订阅三种行为会在两条路径上慢慢分叉。
             isDemoMode = true
+            try await establish(demoClient)
         } catch {
             isDemoMode = false
             status = .failed("演示模式启动失败：\(error)")
@@ -710,6 +864,24 @@ final class SidecarService: ObservableObject {
     }
 
     func stop() async {
+        // 在飞 prompt 属于这条连接：中止它，但排队消息在「主动重连」时保留
+        // （重连完成后按原顺序继续），用户主动断开/切换时清空。
+        let abortedInFlight = activePrompt != nil
+        promptGeneration += 1
+        promptTask?.cancel()
+        promptTask = nil
+        activePrompt = nil
+        if abortedInFlight {
+            // 被中止的这条不会自动重发（可能已经动过工具），要明确告诉用户。
+            conversation?.appendSystem(isReconnecting
+                ? "连接重建中：正在处理的那条消息已中止，重连完成后可以重新发送。"
+                : "连接已断开：正在处理的那条消息已中止。")
+        }
+        if !isReconnecting {
+            discardQueuedPrompts(reason: "连接已断开")
+            terminalFeedbackKeys.removeAll()
+        }
+        conversation?.setWorking(false)
         notificationTask?.cancel()
         notificationTask = nil
         if let supervisor {
@@ -722,6 +894,7 @@ final class SidecarService: ObservableObject {
         demoPeer = nil
         isDemoMode = false
         sessionID = nil
+        hasEstablishedSession = false
         // 终端 MCP server **不随 stop 关闭**：它服务的是"App 生命周期内的所有
         // 会话"而不是单个 sidecar 连接。重新连接时 start() 幂等复用同一监听
         // （端点不变，session/new 重新注册即可）。进程退出时监听自然消亡。
@@ -789,6 +962,9 @@ final class SidecarService: ObservableObject {
             self.sessionID = sid
             applyConfigOptions(session.configOptions, reason: "session/new")
             conversation?.beginSession()
+            // 排队消息属于旧会话语境，不能带进新会话（用户要的是"重新开始"）。
+            discardQueuedPrompts(reason: "已开始新会话")
+            terminalFeedbackKeys.removeAll()
             conversation?.appendSystem("已开始新会话（工作区 \(workspaceRoot.path)）")
         } catch {
             diagnostics.append("[newSession] \(error)")
@@ -798,36 +974,188 @@ final class SidecarService: ObservableObject {
 
     /// 统一发送入口：把一条用户消息落进对话流并交给 agent。
     ///
-    /// Composer 与空会话示例任务共用这一条路径，避免两处各写一份
+    /// Composer、空会话示例任务、终端回喂共用这一条路径，避免各处各写一份
     /// 「appendUser → setWorking → prompt → handlePromptResult」而慢慢分叉。
-    /// 返回是否真的发出了请求（未连接 / 空文本时为 false）。
+    ///
+    /// 语义（稳定性底座 A）：
+    ///   - 同一会话**单飞**：已有在飞 prompt 时进有界队列，按到达顺序发送；
+    ///   - 启动/重连窗口内到达的消息也排队，重连完成后自动发出（不直接抛错）；
+    ///   - 未配置模型 / 连接失败 / 队列满：明确拒绝并说明原因（不静默吞掉）。
     @discardableResult
     func sendPrompt(_ text: String) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        guard let client, let sessionID, case .ready = status else {
-            conversation?.appendSystem("agent 还没连接，消息没有发出。请先完成配置或重新连接。")
+
+        if !acceptsPrompt {
+            switch status {
+            case .needsKey:
+                conversation?.appendSystem("还没有可用的模型配置，消息没有发出。请先打开配置引导填入凭据或选择端点。")
+            case .failed:
+                conversation?.appendSystem("agent 连接失败，消息没有发出。请点「重试连接」后再发送。")
+            default:
+                conversation?.appendSystem("agent 还没连接，消息没有发出。请先完成配置或重新连接。")
+            }
             return false
         }
+
+        guard enqueue(trimmed) else { return false }
         conversation?.appendUser(trimmed)
-        conversation?.setWorking(true)
-        do {
-            if let result = try await client.prompt(sessionId: sessionID, text: trimmed) {
-                conversation?.handlePromptResult(result)
-            } else {
-                conversation?.setWorking(false)
-            }
-            return true
-        } catch {
-            diagnostics.append("[prompt] \(error)")
-            conversation?.appendSystem("发送失败：\(error)。可以重试；若一直失败，请重新连接或检查模型配置。")
-            conversation?.setWorking(false)
+        drainPromptQueue()
+        return true
+    }
+
+    /// 终端输出回喂：与用户消息同一条发送路径（单飞 + 排队），并带幂等键。
+    ///
+    /// 幂等键 = SHA-256(命令 + 输出)。同一段回喂可能从两条通道各来一次
+    /// （审批卡「在终端运行」的捕获回调 + MCP 迟到输出的收敛回调），
+    /// 没有去重就会向 agent 重复发同一段上下文、对话流也重复记两条。
+    /// 重复到达时只记**一条**系统消息，不再发 prompt。
+    func sendTerminalFeedback(command: String, output: String) {
+        let key = Self.terminalFeedbackKey(command: command, output: output)
+        if terminalFeedbackKeys.contains(key) {
+            conversation?.appendSystem("这段终端输出已经回传过（指纹 \(key.prefix(8))），本次没有重复发送。")
+            return
+        }
+        guard acceptsPrompt else {
+            conversation?.appendSystem("agent 未连接，终端输出没有回传给 agent（命令已在终端执行）。可以重新连接后再问。")
+            return
+        }
+        let prompt = """
+        以下命令已在你的终端里执行完毕：
+        `\(command)`
+        终端实际输出：
+        ```
+        \(output)
+        ```
+        请基于以上输出继续。
+        """
+        guard enqueue(prompt) else { return }
+        rememberTerminalFeedback(key)
+        conversation?.appendSystem("正在把终端输出回喂给 agent…")
+        drainPromptQueue()
+    }
+
+    /// 终端回喂的幂等键（命令 + 输出的 SHA-256）。
+    ///
+    /// 用哈希而不是拼接原文：输出可能上万行，存原文既占内存又不好比较；
+    /// 命令与输出之间插 0 字节分隔，避免 ("ab","c") 与 ("a","bc") 撞同一个键。
+    nonisolated static func terminalFeedbackKey(command: String, output: String) -> String {
+        var data = Data(command.utf8)
+        data.append(0)
+        data.append(contentsOf: output.utf8)
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 入队（不触发发送）。队列满时给用户明确回复并返回 false。
+    private func enqueue(_ text: String) -> Bool {
+        guard promptQueue.enqueue(QueuedPrompt(text: text)) else {
+            conversation?.appendSystem(
+                "排队已满（最多 \(Self.promptQueueLimit) 条），这条没有发出。等前面的消息完成后再试。")
             return false
+        }
+        return true
+    }
+
+    /// 队列泵：只在就绪、有会话、没有在飞 prompt 时取队首发送。
+    ///
+    /// 故意不 `await` 完整的 prompt：`sendPrompt` 要在入队后立刻返回，
+    /// 用户才能继续输入下一条（它会进队列），而不是被上一轮锁住输入框。
+    private func drainPromptQueue() {
+        guard activePrompt == nil, promptTask == nil else { return }
+        guard case .ready = status, let sessionID, let client else { return }
+        guard let item = promptQueue.dequeue() else { return }
+
+        activePrompt = item
+        conversation?.setWorking(true)
+        let generation = promptGeneration
+        promptTask = Task { [weak self] in
+            await self?.runPrompt(item, client: client, sessionID: sessionID, generation: generation)
         }
     }
 
+    private func runPrompt(_ item: QueuedPrompt,
+                           client: DshAcpClient,
+                           sessionID: String,
+                           generation: Int) async {
+        do {
+            let result = try await client.prompt(sessionId: sessionID, text: item.text, timeout: promptTimeout)
+            guard generation == promptGeneration else { return }
+            conversation?.handlePromptResult(result)
+        } catch is CancellationError {
+            // stop()/主动取消：不要往新会话里补一条旧轮次的失败消息。
+            return
+        } catch AcpError.timeout(let method) {
+            guard generation == promptGeneration else { return }
+            diagnostics.append("[prompt] \(method) 超时（\(Int(promptTimeout))s），发送 session/cancel")
+            // 超时与 cancel 联动：本地先收回这一轮，再让服务端停下（stopReason=cancelled）。
+            try? await client.cancel(sessionId: sessionID)
+            conversation?.setWorking(false)
+            conversation?.appendSystem(
+                "这一轮超过 \(Self.durationText(promptTimeout)) 没有完成，已请求中断。"
+                + "可以重新发送；若反复超时，先检查模型连接是否可用。")
+        } catch let error as AcpError {
+            guard generation == promptGeneration else { return }
+            diagnostics.append("[prompt] \(error)")
+            conversation?.setWorking(false)
+            switch error {
+            case .ended, .notStarted:
+                // 崩溃/重连：排队的消息会等连接恢复后继续；这条已经飞出去的不自动重发，
+                // 避免与可能已执行过的工具调用重复产生副作用。
+                conversation?.appendSystem("连接中断，这条消息没有完成。重连完成后可以重新发送；队列里的其它消息会自动继续。")
+            default:
+                conversation?.appendSystem("发送失败：\(error)。可以重试；若一直失败，请重新连接或检查模型配置。")
+            }
+        } catch {
+            guard generation == promptGeneration else { return }
+            diagnostics.append("[prompt] \(error)")
+            conversation?.setWorking(false)
+            conversation?.appendSystem("发送失败：\(error)。可以重试；若一直失败，请重新连接或检查模型配置。")
+        }
+        finishPrompt(item, generation: generation)
+    }
+
+    /// 收尾一个在飞 prompt：清槽位，就绪则继续泵下一条，否则停下等待重连。
+    private func finishPrompt(_ item: QueuedPrompt, generation: Int) {
+        guard generation == promptGeneration else { return }
+        if activePrompt?.id == item.id { activePrompt = nil }
+        promptTask = nil
+        guard case .ready = status else {
+            conversation?.setWorking(false)
+            return
+        }
+        if promptQueue.isEmpty {
+            conversation?.setWorking(false)
+        } else {
+            drainPromptQueue()
+        }
+    }
+
+    private func rememberTerminalFeedback(_ key: String) {
+        terminalFeedbackKeys.append(key)
+        if terminalFeedbackKeys.count > Self.terminalFeedbackKeyLimit {
+            terminalFeedbackKeys.removeFirst(terminalFeedbackKeys.count - Self.terminalFeedbackKeyLimit)
+        }
+    }
+
+    /// 清空排队（用户主动断开 / 重连失败 / 界面「清空排队」）。
+    func discardQueuedPrompts(reason: String) {
+        guard !promptQueue.isEmpty else { return }
+        let count = promptQueue.count
+        promptQueue.removeAll()
+        conversation?.appendSystem("\(reason)：\(count) 条排队中的消息已取消（未发送）。")
+    }
+
+    /// Composer 上的「清空排队」。
+    func clearQueuedPrompts() {
+        discardQueuedPrompts(reason: "已清空排队")
+    }
+
     /// 中断当前 prompt 轮次（session/cancel）；dsh 会以 stopReason=cancelled 收尾。
+    ///
+    /// 与排队联动：用户按停止是「这一轮 + 后面排的都不要了」，只取消在飞的那条
+    /// 而让队列继续发，会让人以为停止键没生效。
     func cancelCurrent() async {
+        discardQueuedPrompts(reason: "已中断当前轮次")
         guard let sessionID, let client else { return }
         do {
             try await client.cancel(sessionId: sessionID)
@@ -835,6 +1163,15 @@ final class SidecarService: ObservableObject {
         } catch {
             diagnostics.append("[cancel] \(error)")
         }
+    }
+
+    /// 「N 分 M 秒」/「N 秒」的人话时长。
+    nonisolated static func durationText(_ seconds: TimeInterval) -> String {
+        let total = Int(seconds.rounded())
+        if total < 60 { return "\(total) 秒" }
+        let minutes = total / 60
+        let rest = total % 60
+        return rest == 0 ? "\(minutes) 分钟" : "\(minutes) 分 \(rest) 秒"
     }
 
     /// 当前工作区的历史会话，**从本地落盘索引读**。
@@ -886,6 +1223,9 @@ final class SidecarService: ObservableObject {
             sessionID = summary.sessionId
             applyConfigOptions(result.configOptions, reason: "session/resume")
             conversation?.beginSession()
+            // 排队消息属于旧会话：恢复历史会话时不能把它们带进另一段上下文。
+            discardQueuedPrompts(reason: "已切换会话")
+            terminalFeedbackKeys.removeAll()
             conversation?.appendSystem("已在该会话的上下文里继续：\(summary.displayTitle)")
         } catch {
             diagnostics.append("[resume] \(error)")
@@ -916,27 +1256,78 @@ final class SidecarService: ObservableObject {
 
     // MARK: - 握手与通知订阅
 
-    private func handshake(_ client: DshAcpClient) async throws {
-        let result = try await client.initialize(
-            clientName: "CogniTerm",
-            clientVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
-        )
-        let session = try await client.newSession(cwd: workspaceRoot, mcpServers: terminalMCPServers)
-        let sid = try {
-            guard let id = session.sessionId else { throw AcpError.decode("session/new missing sessionId") }
-            return id
-        }()
-
-        await MainActor.run {
+    /// 建立/恢复一条连接上的会话。首次启动与崩溃重启共用。
+    ///
+    /// 恢复顺序（重启时）：initialize → `session/resume`（原 sessionID + 原 cwd）；
+    /// resume 失败才 `session/new`，并在对话流**明确说明上下文已重置**——用户必须
+    /// 知道 agent 已经忘了之前的对话，而不是以为还在同一个上下文里继续。
+    ///
+    /// 失败即抛错：supervisor 会把这次拉起判为 failed 并终止进程，不会无限重启
+    /// 一个必然失败的配置。
+    private func establish(_ client: DshAcpClient) async throws {
+        // 旧 client 已被 transport 断开；先切到新 client，诊断/后续调用才有落点。
+        self.client = client
+        let isRecovery = hasEstablishedSession && sessionID != nil
+        let previousSessionID = sessionID
+        do {
+            let info = try await client.initialize(
+                clientName: "CogniTerm",
+                clientVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+            )
             // 协议版本属于诊断信息，不进入用户可见的状态行。
-            self.diagnostics.append("[acp] 协议版本 v\(result.protocolVersion)")
-            self.serverInfo = "agent \(result.serverInfo.name) \(result.serverInfo.version)"
-            self.sessionID = sid
-            self.status = .ready
+            diagnostics.append("[acp] 协议版本 v\(info.protocolVersion)")
+            serverInfo = "agent \(info.serverInfo.name) \(info.serverInfo.version)"
+
+            if isRecovery, let previousSessionID {
+                // 旧连接上的待审批 continuation 永远不会回来了：先 fail-closed 作废，
+                // 否则 PermissionBroker 的串行链会堵在这条死请求上。
+                conversation?.discardPendingApprovals(reason: "连接已重建，未处理的审批")
+                do {
+                    let resumed = try await client.resume(sessionId: previousSessionID,
+                                                          cwd: workspaceRoot,
+                                                          mcpServers: terminalMCPServers)
+                    applyConfigOptions(resumed.configOptions, reason: "session/resume（重连恢复）")
+                    conversation?.appendSystem("agent 已重新连接，原会话上下文已恢复，可以接着刚才的话题继续。")
+                } catch {
+                    diagnostics.append("[recover] session/resume 失败：\(error)")
+                    let session = try await client.newSession(cwd: workspaceRoot,
+                                                              mcpServers: terminalMCPServers)
+                    let sid = try {
+                        guard let id = session.sessionId else {
+                            throw AcpError.decode("session/new missing sessionId")
+                        }
+                        return id
+                    }()
+                    sessionID = sid
+                    applyConfigOptions(session.configOptions, reason: "session/new（恢复失败后重置）")
+                    // 不调 beginSession：轨迹要留着，用户还得看得见之前的对话。
+                    conversation?.appendSystem(
+                        "agent 已重新连接，但原会话无法恢复（会话记录不可用或已被清理），"
+                        + "上下文已重置：现在开始的是一个新会话。上面的对话记录仍在，但 agent 不再记得它们。")
+                }
+            } else {
+                let session = try await client.newSession(cwd: workspaceRoot,
+                                                          mcpServers: terminalMCPServers)
+                let sid = try {
+                    guard let id = session.sessionId else {
+                        throw AcpError.decode("session/new missing sessionId")
+                    }
+                    return id
+                }()
+                sessionID = sid
+                applyConfigOptions(session.configOptions, reason: "session/new")
+                conversation?.beginSession()
+            }
+            observeNotifications(client)
+            hasEstablishedSession = true
+            status = .ready
+            // 启动/重连窗口里排队的 prompt：按到达顺序开始发送。
+            drainPromptQueue()
+        } catch {
+            diagnostics.append("[acp] 握手失败：\(error)")
+            status = .failed("agent 启动失败：\(error)")
+            throw error
         }
-        applyConfigOptions(session.configOptions, reason: "session/new")
-        conversation?.beginSession()
-        observeNotifications(client)
     }
 
     /// 用一份服务端给的完整选项集替换本地状态。
@@ -1000,9 +1391,10 @@ final class SidecarService: ObservableObject {
     }
 
     private var isBusy: Bool {
-        if case .starting = status { return true }
-        if case .ready = status { return true }
-        return false
+        switch status {
+        case .starting, .restarting, .ready: return true
+        case .stopped, .needsKey, .failed: return false
+        }
     }
 }
 

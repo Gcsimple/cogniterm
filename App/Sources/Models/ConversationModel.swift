@@ -590,14 +590,23 @@ final class ConversationModel: ObservableObject {
         usage = nil
         expandedResultRows.removeAll()
         toolCalls.clear()
-        // 统一队列里挂着的审批全部跟着旧会话作废（fail-closed：一条都不执行）。
-        // ACP 侧的 continuation 也必须应答，否则 PermissionBroker 的串行链
-        // 会永远停在这条请求上，新会话的审批再也进不来。
+        discardPendingApprovals(reason: "新会话开始")
+    }
+
+    /// 作废所有待审批请求（fail-closed：一条都不执行），**保留**对话流。
+    ///
+    /// 与 `beginSession` 拆开是因为「同一个会话的重连恢复」需要清审批但不能清轨迹：
+    /// 崩溃重启后 resume 回原上下文时，用户还要看得见之前聊了什么。旧实现只有
+    /// beginSession 一条路径，重连恢复要么丢历史、要么让审批卡挂在一个已经死掉的
+    /// 连接上（continuation 永远不会 resume，PermissionBroker 的串行链从此堵死）。
+    func discardPendingApprovals(reason: String) {
         approvalTimeoutTask?.cancel()
         approvalTimeoutTask = nil
         displayedTerminalID = nil
         let discarded = pendingApprovals
         pendingApprovals.removeAll()
+        // ACP 侧的 continuation 也必须应答，否则 PermissionBroker 的串行链
+        // 会永远停在这条请求上，新会话的审批再也进不来。
         for approval in discarded {
             switch approval {
             case .permission(let pending):
@@ -607,7 +616,7 @@ final class ConversationModel: ObservableObject {
             }
         }
         if !discarded.isEmpty {
-            appendSystem("新会话开始：\(discarded.count) 条待审批请求已作废（fail-closed：未执行）")
+            appendSystem("\(reason)：\(discarded.count) 条待审批请求已作废（fail-closed：未执行）")
         }
     }
 

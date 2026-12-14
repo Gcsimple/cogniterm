@@ -188,14 +188,14 @@ struct SidebarView: View {
                 } label: {
                     Label("打开配置引导…", systemImage: "key")
                 }
-            case .starting, .ready:
+            case .starting, .restarting, .ready:
                 Button(role: .destructive) {
                     showContextDetails = false
                     Task { await sidecar.stop() }
                 } label: {
                     Label("断开连接", systemImage: "stop.circle")
                 }
-                .disabled(sidecar.status == .starting)
+                .disabled(sidecar.status == .starting || sidecar.status == .restarting)
             case .failed, .stopped:
                 Button {
                     showContextDetails = false
@@ -209,10 +209,7 @@ struct SidebarView: View {
             Button {
                 showContextDetails = false
                 onApplyWorkspace()
-                Task {
-                    await sidecar.stop()
-                    await sidecar.start()
-                }
+                Task { await sidecar.reconnect() }
             } label: {
                 Label("按当前工作区重新连接 agent", systemImage: "arrow.triangle.2.circlepath")
             }
@@ -595,7 +592,7 @@ struct SidebarView: View {
 
     private var isBusy: Bool {
         switch sidecar.status {
-        case .starting, .ready: return true
+        case .starting, .restarting, .ready: return true
         default: return false
         }
     }
@@ -610,6 +607,7 @@ struct SidebarView: View {
         switch sidecar.status {
         case .stopped: return "未连接"
         case .starting: return "启动中…"
+        case .restarting: return "正在重新连接…"
         case .ready: return "已连接"
         case .needsKey: return "需要配置模型"
         case .failed: return "连接失败"
@@ -619,7 +617,7 @@ struct SidebarView: View {
     private var statusColor: Color {
         switch sidecar.status {
         case .ready: return .green
-        case .starting: return .orange
+        case .starting, .restarting: return .orange
         case .failed: return .red
         case .stopped: return .secondary
         case .needsKey: return .yellow

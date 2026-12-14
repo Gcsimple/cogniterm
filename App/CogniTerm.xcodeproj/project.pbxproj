@@ -62,6 +62,7 @@
 		BF100000000000000000C010 /* RemoteExecutionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FR100000000000000000C010 /* RemoteExecutionTests.swift */; };
 		BF100000000000000000C011 /* SSHPasswordStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FR100000000000000000C011 /* SSHPasswordStoreTests.swift */; };
 		BF100000000000000000C012 /* OnboardingEndpointTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FR100000000000000000C012 /* OnboardingEndpointTests.swift */; };
+		BF100000000000000000C013 /* SidecarRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FR100000000000000000C013 /* SidecarRecoveryTests.swift */; };
 		BF100000000000000000C003 /* CoreProfilePatchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FR100000000000000000C003 /* CoreProfilePatchTests.swift */; };
 		BF100000000000000000C004 /* SidecarEnvironmentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FR100000000000000000C004 /* SidecarEnvironmentTests.swift */; };
 		BF100000000000000000C005 /* SessionConfigOptionFlowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FR100000000000000000C005 /* SessionConfigOptionFlowTests.swift */; };
@@ -120,6 +121,7 @@
 		FR100000000000000000C010 /* RemoteExecutionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteExecutionTests.swift; sourceTree = "<group>"; };
 		FR100000000000000000C011 /* SSHPasswordStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHPasswordStoreTests.swift; sourceTree = "<group>"; };
 		FR100000000000000000C012 /* OnboardingEndpointTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingEndpointTests.swift; sourceTree = "<group>"; };
+		FR100000000000000000C013 /* SidecarRecoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidecarRecoveryTests.swift; sourceTree = "<group>"; };
 		FR100000000000000000C003 /* CoreProfilePatchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreProfilePatchTests.swift; sourceTree = "<group>"; };
 		FR100000000000000000C004 /* SidecarEnvironmentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidecarEnvironmentTests.swift; sourceTree = "<group>"; };
 		FR100000000000000000C005 /* SessionConfigOptionFlowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionConfigOptionFlowTests.swift; sourceTree = "<group>"; };
@@ -293,6 +295,7 @@
 				FR100000000000000000C010 /* RemoteExecutionTests.swift */,
 				FR100000000000000000C011 /* SSHPasswordStoreTests.swift */,
 				FR100000000000000000C012 /* OnboardingEndpointTests.swift */,
+				FR100000000000000000C013 /* SidecarRecoveryTests.swift */,
 			);
 			path = Tests/CogniTermTests;
 			sourceTree = "<group>";
@@ -475,6 +478,7 @@
 				BF100000000000000000C010 /* RemoteExecutionTests.swift in Sources */,
 				BF100000000000000000C011 /* SSHPasswordStoreTests.swift in Sources */,
 				BF100000000000000000C012 /* OnboardingEndpointTests.swift in Sources */,
+				BF100000000000000000C013 /* SidecarRecoveryTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

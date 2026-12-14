@@ -46,8 +46,14 @@ public final class SidecarSupervisor: @unchecked Sendable {
     }
     public var onStateChange: ((SidecarState) -> Void)?
     public var onDiagnostic: ((String) -> Void)?
-    /// 每次成功拉起后回调（首次启动与重启），调用方在此执行 initialize / list+resume。
-    public var onReady: ((DshAcpClient) async -> Void)?
+    /// 每次进程拉起后回调（首次启动与重启），调用方在此执行 initialize +
+    /// session/resume（或 session/new）。
+    ///
+    /// `async throws` 且**在 `spawn` 内被等待**：握手成功之前 supervisor 不会把
+    /// 控制权交还给 `start()`/重启循环。旧实现用 `Task { await onReady }` 甩出去，
+    /// 重启后调用方还在用旧 client、UI 也仍显示「已连接」——正是要修的故障。
+    /// 抛错表示这次拉起不可用：spawn 会终止进程并把 state 置为 failed，不再重试。
+    public var onReady: ((DshAcpClient) async throws -> Void)?
     /// 崩溃事件（restartCount 已递增）。
     public var onCrash: ((Int, Int32?) -> Void)?
 
@@ -58,6 +64,9 @@ public final class SidecarSupervisor: @unchecked Sendable {
     private var serverHandler: ServerRequestHandler?
     private var restartCount = 0
     private var intentionalStop = false
+    /// 进程起来了但握手失败。与「崩溃」分开：崩溃按指数退避重试，握手失败
+    /// 重试同一个二进制只会得到同样的结果（缺凭据/缺配置），直接停在 failed。
+    private var setupFailed = false
 
     public init(config: SidecarConfig) {
         self.config = config
@@ -67,6 +76,7 @@ public final class SidecarSupervisor: @unchecked Sendable {
     public func start(serverHandler: ServerRequestHandler? = nil) async throws -> DshAcpClient {
         stateLock.withLock {
             intentionalStop = false
+            setupFailed = false
             restartCount = 0
             self.serverHandler = serverHandler
         }
@@ -93,17 +103,34 @@ public final class SidecarSupervisor: @unchecked Sendable {
         self.transport = transport
         self.client = client
         state = .running
-        Task { await self.onReady?(client) }
+        do {
+            // 等握手完成再返回：调用方拿到的 client 一定是可用的，UI 也在
+            // onReady 里显式置为 ready（不能只靠 state == .running 推断已连接）。
+            try await onReady?(client)
+        } catch {
+            // 进程起来了但会话建不出来：留住进程只会留下一个没人管的 node。
+            stateLock.withLock { setupFailed = true }
+            transport.terminate()
+            state = .failed
+            throw error
+        }
         return client
     }
 
     private func handleExit(client: DshAcpClient) {
-        let (intentional, count) = stateLock.withLock {
-            (intentionalStop, restartCount)
+        let (intentional, count, setupFailed) = stateLock.withLock {
+            (intentionalStop, restartCount, self.setupFailed)
         }
 
         guard !intentional else {
             state = .stopped
+            return
+        }
+
+        // 握手失败已经由 spawn 置为 failed：这里的退出是终止自己拉起的进程，
+        // 不能再当崩溃走一轮退避重启（否则会无限重启同一个必然失败的配置）。
+        guard !setupFailed else {
+            state = .failed
             return
         }
 
@@ -118,6 +145,9 @@ public final class SidecarSupervisor: @unchecked Sendable {
         stateLock.withLock {
             restartCount = count + 1
         }
+        // 退避期间也必须是 restarting：state 还停在 .running 的话，界面会把
+        // 「进程没了、正在等重启」显示成「已连接」。
+        state = .restarting
 
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(backoff * 1_000_000_000))

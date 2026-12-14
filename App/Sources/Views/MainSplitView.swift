@@ -133,21 +133,8 @@ struct MainSplitView: View {
             // request_permission，于是启动就能截到「agent 想跑命令，等你批准」这一屏。
             if UserDefaults.standard.bool(forKey: "demoApprovalOnLaunch") {
                 await sidecar.enterDemo()
-                if let sid = sidecar.sessionID {
-                    let text = "清一下构建产物"
-                    conversation.appendUser(text)
-                    conversation.setWorking(true)
-                    do {
-                        if let result = try await sidecar.client?.prompt(sessionId: sid, text: text) {
-                            conversation.handlePromptResult(result)
-                        } else {
-                            conversation.setWorking(false)
-                        }
-                    } catch {
-                        conversation.appendSystem("发送失败：\(error)。可以重试；若仍失败请重新连接。")
-                        conversation.setWorking(false)
-                    }
-                }
+                // 走统一发送入口（单飞/排队），不要绕开它直接 client.prompt。
+                await sidecar.sendPrompt("清一下构建产物")
             }
 
             // 远程执行目录抓手：`defaults write com.cogniterm.app demoSSHPort -int 65021`
@@ -284,6 +271,7 @@ struct MainSplitView: View {
                 demoModeBanner
                 setupNeededBanner
                 sidecarFailureBanner
+                reconnectingBanner
                 cwdDivergenceBar
                 TrajectoryView(conversation: conversation,
                                onRunCommand: runCommandFromMessage,
@@ -459,6 +447,34 @@ struct MainSplitView: View {
         }
     }
 
+    /// 连接断开后自动重连中的主区域提示。
+    ///
+    /// 侧栏状态点也会变，但只靠一个点变色用户看不出"正在恢复、之前的上下文还在不在"。
+    /// 这里明确三件事：连接断了、正在自动重连、现在发的消息会排队（不会丢）。
+    @ViewBuilder
+    private var reconnectingBanner: some View {
+        if sidecar.status == .restarting {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("连接中断，正在自动重新连接…")
+                        .font(.caption.weight(.semibold))
+                    Text(sidecar.queuedPromptCount > 0
+                         ? "已排队 \(sidecar.queuedPromptCount) 条消息，重连完成后会自动按顺序发送。"
+                         : "重连完成后会尽量恢复原会话上下文；现在发送的消息会先排队。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color.orange.opacity(0.10))
+        }
+    }
+
     /// 复制诊断：报告内容由 SidecarService 生成（版本 / 状态 / 工作区 / 诊断行）。
     private func copyDiagnostics() {
         let text = sidecar.diagnosticsReport()
@@ -471,19 +487,15 @@ struct MainSplitView: View {
         }
     }
 
-    /// 空会话示例任务能不能点：真实发送要求连接就绪且当前没有轮次在跑。
+    /// 空会话示例任务能不能点：启动/重连窗口也允许——消息会进队列，连接就绪后发出。
     private var canSendExample: Bool {
-        sidecar.status == .ready && !conversation.isWorking
+        sidecar.acceptsPrompt
     }
 
     /// 示例任务走与 Composer 完全相同的发送路径，产生一次真实 prompt。
     private func sendExampleTask(_ prompt: String) {
         guard canSendExample else {
-            conversation.appendSystem(
-                sidecar.status == .ready
-                    ? "agent 正在处理上一条消息，等它结束后再试这个示例。"
-                    : "agent 还没连接，示例没有发出。请先完成配置或点「重试连接」。"
-            )
+            conversation.appendSystem("agent 还没连接，示例没有发出。请先完成配置或点「重试连接」。")
             return
         }
         Task { await sidecar.sendPrompt(prompt) }
@@ -815,34 +827,9 @@ struct MainSplitView: View {
     ///      提示，这里补送完整输出。
     /// 措辞保持中立（不强调"没有让你直接执行"），两条路都说得通。
     private func feedTerminalOutputBackToAgent(command: String, output: String) {
-        guard let sessionID = sidecar.sessionID, case .ready = sidecar.status else {
-            conversation.appendSystem("agent 未连接，终端输出没有回传给 agent（命令已在终端执行）。可以重新连接后再问。")
-            return
-        }
-        let prompt = """
-        以下命令已在你的终端里执行完毕：
-        `\(command)`
-        终端实际输出：
-        ```
-        \(output)
-        ```
-        请基于以上输出继续。
-        """
-        conversation.appendSystem("正在把终端输出回喂给 agent…")
-        conversation.setWorking(true)
-        Task {
-            do {
-                let result = try await sidecar.client?.prompt(sessionId: sessionID, text: prompt)
-                if let result {
-                    conversation.handlePromptResult(result)
-                } else {
-                    conversation.setWorking(false)
-                }
-            } catch {
-                conversation.appendSystem("终端输出回传失败：\(error)。命令已经执行完，可以重新连接后再问。")
-                conversation.setWorking(false)
-            }
-        }
+        // 统一交给 SidecarService：单飞/排队 + 幂等键（命令 + 输出 hash）。
+        // 同一段回喂可能从审批卡与 MCP 迟到输出两条通道各来一次，重复只记一条系统消息。
+        sidecar.sendTerminalFeedback(command: command, output: output)
     }
 
     // MARK: - 操作
@@ -855,12 +842,10 @@ struct MainSplitView: View {
         // 不再重启 shell：切工作区不该把正在跑的构建/ssh 一起干掉。
         // 终端只记住新目录，由工具条上的"同步目录"按钮决定何时注入 cd。
         terminal.workspaceChanged(to: URL(fileURLWithPath: standardized))
-        // 已连接时切换工作区需要用新 cwd 重建会话。
+        // 已连接时切换工作区需要用新 cwd 重建会话。走 reconnect：它会把重建窗口
+        // 内到达的消息排进队列（而不是撞上 stopped 丢掉）。
         if case .ready = sidecar.status {
-            Task {
-                await sidecar.stop()
-                await sidecar.start()
-            }
+            Task { await sidecar.reconnect() }
         }
     }
 
