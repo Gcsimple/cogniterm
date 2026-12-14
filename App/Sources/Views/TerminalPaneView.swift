@@ -837,16 +837,26 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// 历史**（scrollback 2000 行起步），不能整个塞进引用；且每行会被补齐到整列
     /// 宽（右侧填充空格），必须剥掉再掐首尾空行，否则引用里一半是空白。
     func sendScreenToAgent(lineCount: Int = 50) {
-        guard let view else {
+        guard let text = bufferTailText(lineCount) else {
             noteDiagnostic("[terminal] 终端视图未就绪，无法读取屏幕内容")
             return
         }
-        guard let data = try? view.getBufferAsData(kind: .active, encoding: .utf8) else {
-            noteDiagnostic("[terminal] 读取终端缓冲区失败")
+        guard !text.isEmpty else {
+            noteDiagnostic("[terminal] 当前屏幕没有可引用的内容")
             return
         }
-        let raw = String(decoding: data, as: UTF8.self)
-        // 逐行剥掉右侧填充空白（translateBufferLineToString 按列宽补齐）。
+        TerminalQuoteStore.shared.setQuote(text)
+    }
+
+    /// 终端缓冲区末尾 N 行，剥掉右侧补位空格与首尾空行。nil = 视图未就绪。
+    ///
+    /// 两个消费方（「发送当前屏幕」与 SSH 失败面板的「查看原始输出」）都受
+    /// 同一件事影响：`getBufferAsData` 遍历的是 `buffer.lines`（含回看历史，
+    /// 每行还会按列宽补齐空格），不修剪就会带上一半空白和几分钟前的输出。
+    private func bufferTailText(_ lineCount: Int) -> String? {
+        guard let view else { return nil }
+        let raw = String(decoding: view.getBufferAsData(kind: .active, encoding: .utf8),
+                         as: UTF8.self)
         let trimmedLines = raw.split(separator: "\n", omittingEmptySubsequences: false)
             .map { line -> Substring in
                 var end = line.endIndex
@@ -855,15 +865,10 @@ final class TerminalSession: ObservableObject, Identifiable {
                 }
                 return line[..<end]
             }
-        // 只取末尾 N 行（buffer.lines 含回看历史，全取会带上几分钟前的输出）。
         var tail = Array(trimmedLines.suffix(lineCount))
         while let first = tail.first, first.isEmpty { tail.removeFirst() }
         while let last = tail.last, last.isEmpty { tail.removeLast() }
-        guard !tail.isEmpty else {
-            noteDiagnostic("[terminal] 当前屏幕没有可引用的内容")
-            return
-        }
-        TerminalQuoteStore.shared.setQuote(tail.joined(separator: "\n"))
+        return tail.joined(separator: "\n")
     }
 
     // MARK: 在终端运行（审批卡出口）
@@ -1269,6 +1274,30 @@ final class TerminalSession: ObservableObject, Identifiable {
         }
     }
 
+    /// SSH 会话是不是以「连接失败」收场。
+    ///
+    /// 退出码 255 是 ssh 自己的连接层失败约定（DNS、端口不通、被拒、认证失败
+    /// 都走这里）；`.failed` 则是连 ssh 进程都没起来。两者都值得一份结构化
+    /// 恢复面板，而不是和本地 shell 共用一行「已退出 + 重启」——用户既不知道
+    /// 255 是什么意思，也不知道该改什么。
+    var isSSHConnectionFailure: Bool {
+        guard kind == .ssh else { return false }
+        switch status {
+        case .failed: return true
+        case .exited(let code): return code != 0
+        case .idle, .running: return false
+        }
+    }
+
+    /// 最近一次连接失败时终端缓冲区里的原文（尾部），给「查看原始输出」用。
+    ///
+    /// 为什么读缓冲区而不是自己再存一份：ssh 的错误可能来自 ControlMaster、
+    /// 认证代理或远端 shell，全都只出现在 PTY 输出里；缓冲区本来就是唯一
+    /// 真相源，再存一份只会两边不一致。
+    func rawTerminalOutput(maxLines: Int = 400) -> String {
+        bufferTailText(maxLines) ?? ""
+    }
+
     /// 本地：优先显示 shell 自报的目录（OSC 7），没有就显示工作区根。
     ///
     /// 远程：显示**远程执行目录**（用户设定的那个），而不是本地工作区——
@@ -1286,10 +1315,10 @@ final class TerminalSession: ObservableObject, Identifiable {
 
     func syncHint() -> String? {
         if let pending = pendingDirectorySync {
-            return "工作区已切到 \(abbreviatingHome(pending) ?? pending)，点击让终端跟进"
+            return "工作区已切到 \(abbreviatingHome(pending) ?? pending)，终端还停在旧目录"
         }
         if let pending = pendingRemoteDirectorySync {
-            return "远程执行目录是 \(pending)，点击让远端 shell 跟进"
+            return "远程执行目录是 \(pending)，远端 shell 还停在旧目录"
         }
         return nil
     }
@@ -1736,6 +1765,12 @@ struct TerminalPanel: View {
     @State private var showRemoteDirectory = false
     /// 登录密码设置（只有 SSH 会话会置 true）。
     @State private var showPasswordSheet = false
+    /// SSH 连接失败时「查看原始输出」弹层。
+    @State private var showSSHRawOutput = false
+
+    /// 失败面板的「编辑目标」：由 MainSplitView 打开预填了目标的表单
+    /// （删掉失败的那个标签、保住用户已填的其他字段）。
+    var onEditSSHTarget: (TerminalSession) -> Void = { _ in }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1763,7 +1798,10 @@ struct TerminalPanel: View {
             if session.pendingInjectionCount > 0 {
                 injectionBusyBar
             }
-            if !session.status.isRunning {
+            if session.isSSHConnectionFailure {
+                Divider()
+                sshFailurePanel
+            } else if !session.status.isRunning {
                 Divider()
                 stoppedBar
             }
@@ -1888,11 +1926,61 @@ struct TerminalPanel: View {
         .help("回到输出末尾（也可以用滚轮向下滚到底）")
     }
 
+    /// 工具条：**固定 6 个可见按钮**，其余低频动作收进「更多」。
+    ///
+    /// 960pt 是最小窗口宽度，侧栏吃掉 240pt 之后这一行只剩 ~680pt。
+    /// 旧版把 12 个图标平铺在这里，窄窗口下要么被压缩成看不清的间距，
+    /// 要么把最右的重启挤出可视区——高频动作反而最难够到。
+    ///
+    /// 布局规则：
+    /// - 左侧身份/目录信息用 `ViewThatFits` 整体让位（窄窗口只留状态）；
+    /// - 右侧按钮组 `fixedSize`，永远不被压缩、不换行；
+    /// - 字号是一个菜单（放大/缩小/恢复），只占一个可见位。
     private var toolbar: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             // 会话身份已经由上方标签栏（TerminalTabBar）承担，这里不再重复
             // 「本地 shell / user@host」——只留「跑的是什么 shell、在哪个目录」，
             // 也就是标签栏答不出来的那部分。
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    statusIdentity
+                    directoryText
+                }
+                statusIdentity
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipped()
+
+            // 宠物跟着工具栏走：工具栏是确定性布局的一行，比在画布上开
+            // 浮层省掉一堆对齐坑（曾试过 ZStack bottomTrailing，气泡一展开
+            // 宠物就漂到半空）。
+            PetOverlayView(session: session)
+
+            HStack(spacing: 2) {
+                icon("magnifyingglass", help: "查找（在回看缓冲里搜索）· ⌘F", enabled: true) {
+                    session.showFind()
+                }
+                icon("stop.circle", help: "发送 Ctrl-C · ⌘.", enabled: session.status.isRunning) {
+                    session.interrupt()
+                }
+                icon("arrow.clockwise", help: "重启 shell · ⌘R", enabled: true) {
+                    session.restart()
+                }
+                icon("doc.on.doc", help: "复制选中内容 · ⌘C", enabled: true) {
+                    session.copySelection()
+                }
+                fontSizeMenu
+                moreMenu
+            }
+            .fixedSize()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+    }
+
+    /// 工具条左侧的身份标记：SSH / 本地 + 运行状态。窄窗口下唯一保留的信息。
+    private var statusIdentity: some View {
+        HStack(spacing: 6) {
             Image(systemName: session.kind == .ssh ? "network" : (session.bellActive ? "bell.fill" : "terminal"))
                 .font(.caption2)
                 .foregroundStyle(session.bellActive ? Color.orange : (session.kind == .ssh ? Color.blue : Color.secondary))
@@ -1902,112 +1990,106 @@ struct TerminalPanel: View {
                 .font(.caption2)
                 .foregroundStyle(session.status.isRunning ? .secondary : .tertiary)
                 .lineLimit(1)
-
-            if session.kind == .ssh {
-                remoteDirectoryButton
-            } else if let directory = session.directoryText {
-                Text(directory)
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .truncationMode(.head)
-            }
-
-            Spacer(minLength: 8)
-
-            // 宠物跟着工具栏走：工具栏是确定性布局的一行，比在画布上开
-            // 浮层省掉一堆对齐坑（曾试过 ZStack bottomTrailing，气泡一展开
-            // 宠物就漂到半空）。
-            PetOverlayView(session: session)
-
-            if let hint = session.syncHint() {
-                Text("工作区已切换")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .help(hint)
-            }
-
-            // 登录密码：只在 SSH 会话出现。图标状态直接反映"这台主机存没存密码"，
-            // 因为"为什么这次没自动填"是用户第一个会问的问题。
-            if session.kind == .ssh {
-                icon("key.fill",
-                     help: session.savedPassword == nil
-                         ? "登录密码未保存：每次连接都要手动输入 · 点击设置"
-                         : "已保存登录密码，连接时自动填入 · 点击修改或清除",
-                     enabled: true,
-                     highlighted: session.savedPassword == nil) {
-                    showPasswordSheet = true
-                }
-            }
-
-            // 选区 → agent：把选中的终端输出塞进输入框（VS Code「Add to Chat」同款）。
-            // 常显不禁用：SwiftTerm 的选区变化没有委托可订阅，点击时若无选区
-            // 会走诊断提示——比做一个永远不更新的 disabled 按钮好。
-            icon("text.quote", help: "把选中的终端输出引用给 agent（先选中文本）· ⌘I", enabled: true) {
-                session.askAgentWithSelection()
-            }
-            // 当前屏幕 → agent：懒得拖选时，把眼睛正看着的这一屏发出去。
-            icon("rectangle.on.rectangle",
-                 help: "把当前屏幕最近 50 行输出引用给 agent（⌘I 是发手选内容）· ⌘⇧I",
-                 enabled: true) {
-                session.sendScreenToAgent()
-            }
-            icon("arrow.turn.down.right",
-                 help: "把终端切到工作区目录",
-                 enabled: session.status.isRunning,
-                 highlighted: session.pendingDirectorySync != nil) {
-                session.syncWorkingDirectory()
-            }
-            icon("magnifyingglass", help: "查找（在回看缓冲里搜索）· ⌘F", enabled: true) {
-                session.showFind()
-            }
-            icon("eraser", help: "清屏并清空回看缓冲 · ⌘K", enabled: session.status.isRunning) {
-                session.clearScreen()
-            }
-            icon("stop.circle", help: "发送 Ctrl-C · ⌘.", enabled: session.status.isRunning) {
-                session.interrupt()
-            }
-            icon("doc.on.doc", help: "复制选中内容 · ⌘C", enabled: true) {
-                session.copySelection()
-            }
-            icon("doc.on.clipboard", help: "粘贴 · ⌘V", enabled: session.status.isRunning) {
-                session.paste()
-            }
-            icon("textformat.size.smaller", help: "缩小字号 · ⌘-", enabled: true) {
-                session.zoomOut()
-            }
-            icon("textformat.size.larger", help: "放大字号 · ⌘+", enabled: true) {
-                session.zoomIn()
-            }
-            icon("arrow.clockwise", help: "重启 shell · ⌘R", enabled: true) {
-                session.restart()
-            }
+                .truncationMode(.tail)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
     }
 
-    /// SSH 会话的「远程执行目录」入口。
+    /// 目录信息（只读）。入口在「更多」里，但「agent 到底在哪执行」必须一直看得见。
     ///
-    /// 必须可点：本地会话里目录是 agent 文件域的**结果**（改它要走侧栏），
-    /// 而远程会话里「命令在哪个目录跑」是用户随时要能改的东西——否则 SSH
-    /// 会话永远停在登录目录，而 agent 以为自己在项目里。
-    private var remoteDirectoryButton: some View {
-        Button { showRemoteDirectory = true } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "folder")
-                    .font(.system(size: 9))
-                Text(session.remoteWorkingDirectory ?? "选择远程目录")
-                    .font(.system(.caption2, design: .monospaced))
-                    .lineLimit(1)
-                    .truncationMode(.head)
-            }
-            .foregroundStyle(session.remoteWorkingDirectory == nil ? Color.orange : Color.secondary)
+    /// SSH 会话的远程目录**必须可改**：本地会话里目录是 agent 文件域的结果
+    /// （改它要走侧栏），而远程会话里「命令在哪个目录跑」是用户随时要能改的东西。
+    /// 只是这个动作低频到不该占一个常显按钮——收进「更多」，原文保留在气泡里。
+    @ViewBuilder
+    private var directoryText: some View {
+        if session.kind == .ssh {
+            Text(session.remoteWorkingDirectory ?? "远程登录目录")
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(session.remoteWorkingDirectory == nil ? Color.orange : Color.secondary)
+                .lineLimit(1)
+                .truncationMode(.head)
+                .help(session.remoteWorkingDirectory == nil
+                      ? "还没指定远程执行目录：agent 的命令会落在远程登录目录。用右侧「更多」选一个"
+                      : "agent 的命令在这个远程目录里执行 · 用右侧「更多」更改")
+        } else if let directory = session.directoryText {
+            Text(directory)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .truncationMode(.head)
         }
-        .buttonStyle(.plain)
-        .help(session.remoteWorkingDirectory == nil
-              ? "还没指定远程执行目录：agent 的命令会落在远程登录目录。点这里选一个"
-              : "agent 的命令在这个远程目录里执行 · 点击更改")
+    }
+
+    /// 字号（一个可见位）：放大 / 缩小 / 恢复默认。
+    private var fontSizeMenu: some View {
+        Menu {
+            Button("放大字号") { session.zoomIn() }
+            Button("缩小字号") { session.zoomOut() }
+            Button("恢复默认字号") { session.handleShortcut(.zoomReset) }
+            Divider()
+            Text("当前 \(Int(session.fontSize)) pt")
+        } label: {
+            Image(systemName: "textformat.size")
+                .frame(width: 20, height: 18)
+                .foregroundStyle(Color.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("字号（⌘+ / ⌘- / ⌘0）")
+    }
+
+    /// 低频动作的收口：清屏 / 粘贴 / 引用 / 同步目录 / 远程目录 / 登录密码。
+    ///
+    /// 「更多」按钮在有待跟进目录时变橙——同步提示从一行文字降级成一个颜色，
+    /// 既不多占宽度，也不会被窄窗口裁掉。
+    private var moreMenu: some View {
+        Menu {
+            if let hint = session.syncHint() {
+                Text(hint)
+                Divider()
+            }
+            Button { session.clearScreen() } label: {
+                Label("清屏", systemImage: "eraser")
+            }
+            .disabled(!session.status.isRunning)
+            Button { session.paste() } label: {
+                Label("粘贴", systemImage: "doc.on.clipboard")
+            }
+            .disabled(!session.status.isRunning)
+            // 选区 → agent：把选中的终端输出塞进输入框（VS Code「Add to Chat」同款）。
+            Button { session.askAgentWithSelection() } label: {
+                Label("引用选中内容给 agent", systemImage: "text.quote")
+            }
+            // 当前屏幕 → agent：懒得拖选时，把眼睛正看着的这一屏发出去。
+            Button { session.sendScreenToAgent() } label: {
+                Label("把当前屏幕发给 agent", systemImage: "rectangle.on.rectangle")
+            }
+            Divider()
+            Button { session.syncWorkingDirectory() } label: {
+                Label(session.kind == .ssh ? "让远端 shell 切到执行目录" : "让终端切到工作区目录",
+                      systemImage: "arrow.turn.down.right")
+            }
+            .disabled(!session.status.isRunning)
+            if session.kind == .ssh {
+                Divider()
+                Button { showRemoteDirectory = true } label: {
+                    Label(session.remoteWorkingDirectory == nil ? "设置远程执行目录…" : "更改远程执行目录…",
+                          systemImage: "folder")
+                }
+                Button { showPasswordSheet = true } label: {
+                    Label(session.savedPassword == nil ? "设置登录密码…" : "修改登录密码…",
+                          systemImage: "key")
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .frame(width: 20, height: 18)
+                .foregroundStyle(session.syncHint() == nil ? Color.secondary : Color.orange)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("更多终端操作：清屏、粘贴、引用内容、目录与登录密码")
     }
 
     /// 标题的提示：把可用的快捷键一次性列清楚。
@@ -2034,6 +2116,53 @@ struct TerminalPanel: View {
         return lines.joined(separator: "\n")
     }
 
+    /// SSH 连接失败的结构化恢复：重试 / 编辑目标 / 查看原始输出。
+    ///
+    /// 三个出口对应三种真实意图：网络抖一下只想重试（复用同一个 `sshTarget`，
+    /// **不重开表单**）；主机/用户/端口写错要编辑目标（预填当前值，不再手敲）；
+    /// 不知道错在哪就看 ssh 自己打的原文。本地 shell 的退出仍走 `stoppedBar`——
+    /// 它没有"目标"可改，多两个按钮只会添乱。
+    private var sshFailurePanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text("SSH 连接失败")
+                    .font(.caption.weight(.semibold))
+                Text(session.label)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text(session.statusText)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Text("会话没有连上远端。重试会用同一个目标重新连接，不需要重填表单；目标写错了可以改完再连。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Button("重试") { session.restart() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                Button("编辑目标") { onEditSSHTarget(session) }
+                    .controlSize(.small)
+                Button("查看原始输出") { showSSHRawOutput = true }
+                    .controlSize(.small)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.10))
+        .sheet(isPresented: $showSSHRawOutput) {
+            SSHFailureOutputSheet(label: session.label, text: session.rawTerminalOutput())
+        }
+    }
+
     private var stoppedBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle")
@@ -2054,17 +2183,68 @@ struct TerminalPanel: View {
         _ name: String,
         help: String,
         enabled: Bool,
-        highlighted: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             Image(systemName: name)
                 .frame(width: 20, height: 18)
-                .foregroundStyle(highlighted ? Color.orange : Color.secondary)
+                .foregroundStyle(Color.secondary)
         }
         .buttonStyle(.borderless)
         .disabled(!enabled)
         .help(help)
+    }
+}
+
+/// 「查看原始输出」：SSH 连接失败时终端缓冲区里的原文。
+///
+/// 故意不做解释、不做美化——用户来这里就是为了看 ssh 自己说了什么
+/// （`Connection refused` / `Permission denied` / `Host key verification failed`）。
+/// 等宽 + 可选中 + 可复制，够查错、够贴给同事。
+struct SSHFailureOutputSheet: View {
+    let label: String
+    let text: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("SSH 原始输出")
+                    .font(.headline)
+                Text(label)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button("复制") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+                .disabled(text.isEmpty)
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            ScrollView([.horizontal, .vertical]) {
+                Text(text.isEmpty
+                     ? "终端没有留下输出（连接在启动阶段就失败了）。"
+                     : text)
+                    .font(.system(size: 11, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }
+            .frame(minWidth: 520, minHeight: 280)
+            .background(Color(nsColor: .textBackgroundColor))
+            .overlay(RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+
+            Text("只显示最近 400 行。ssh 的错误通常在退出前的最后几行。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .frame(minWidth: 560, idealWidth: 680, minHeight: 360, idealHeight: 460)
     }
 }
 

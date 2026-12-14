@@ -18,8 +18,11 @@ struct MainSplitView: View {
     @ObservedObject private var sessions = SessionManager.shared
     /// 本地会话：只有它的 cwd（OSC 7）与工作区是同一个坐标系，其余同步逻辑仍指它。
     @ObservedObject private var terminal = TerminalSession.shared
-    /// 新建 SSH 会话表单。
-    @State private var showNewSSHSession = false
+    /// 新建 / 编辑 SSH 会话的表单请求。
+    ///
+    /// 用一个 `item` 而不是两个 `sheet`：同一个视图上叠两个 sheet 在 macOS 上
+    /// 只有一个能稳定出现，而「新建」和「编辑失败的目标」必须走同一个表单。
+    @State private var sshSheet: SSHSheetRequest?
     /// DEBUG 夹具：设置窗口没起来时的兜底弹层（只由 `demoSettingsOnLaunch` 打开）。
     @State private var demoSettingsSheet = false
     /// 菜单/快捷键下发的一次性指令（Scene 级 `Commands` 够不到本视图的 `@State`）。
@@ -63,6 +66,8 @@ struct MainSplitView: View {
     @State private var pendingTerminalCommand: String?
     /// 待审批队列是否展开（顶部总数可点开，保证新到的卡都能被看到）。
     @State private var showPendingApprovalList = false
+    /// 待确认的工作区切换：切换会重建 agent 会话，必须先说清后果。
+    @State private var pendingWorkspaceSwitch: PendingWorkspaceSwitch?
     /// 「复制诊断」按钮的短暂反馈（否则点完没有任何回应）。
     @State private var diagnosticsCopied = false
 
@@ -183,7 +188,7 @@ struct MainSplitView: View {
             // 表单只在 ⇧⌘N 之后才存在，同理需要一个不靠键盘的开法。
             if UserDefaults.standard.bool(forKey: "demoNewSSHOnLaunch") {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
-                showNewSSHSession = true
+                sshSheet = SSHSheetRequest(prefill: nil)
             }
 
             // 宠物抓手：`defaults write com.cogniterm.app demoPetLine -string "git st"`
@@ -224,8 +229,8 @@ struct MainSplitView: View {
                 onWorkspaceApplied: applyOnboardingWorkspace
             )
         }
-        .sheet(isPresented: $showNewSSHSession) {
-            NewSSHSessionSheet()
+        .sheet(item: $sshSheet) { request in
+            NewSSHSessionSheet(prefill: request.prefill)
         }
         #if DEBUG
         // 兜底夹具：与 Settings 场景同一个视图、同样的最小尺寸，只是换了容器。
@@ -237,7 +242,7 @@ struct MainSplitView: View {
         #endif
         // ⇧⌘N：菜单在视图树之外，只能靠计数变化把 sheet 拉起来。
         .onChange(of: appCommands.newSSHSessionRequests) { _, _ in
-            showNewSSHSession = true
+            sshSheet = SSHSheetRequest(prefill: nil)
         }
         // ⌘N / 工具栏「新建会话」：与侧栏那个按钮同一条路径（同一连接、不重连）。
         .onChange(of: appCommands.newSessionRequests) { _, _ in
@@ -250,6 +255,31 @@ struct MainSplitView: View {
         }
         .sheet(item: $replay) { item in
             SessionReplayView(state: item.state, title: item.title)
+        }
+        // 切工作区会重建 agent 会话：先说清楚后果，再动手。
+        // 「取消」走 dismissal 回调（按钮与 Esc 都收敛到这里），只还原路径——
+        // sidecar / 对话 / 终端此时一个字节都还没改。
+        .confirmationDialog(
+            "切换工作区？",
+            isPresented: Binding(
+                get: { pendingWorkspaceSwitch != nil },
+                set: { presented in
+                    if !presented { cancelWorkspaceSwitch() }
+                }
+            ),
+            titleVisibility: .visible,
+            presenting: pendingWorkspaceSwitch
+        ) { pending in
+            Button("切换并重建会话") {
+                let target = pending.target
+                pendingWorkspaceSwitch = nil
+                commitWorkspaceSwitch(to: target, reconnect: true)
+            }
+            Button("取消", role: .cancel) { }
+        } message: { pending in
+            Text("会从 \(workspaceDisplayName(pending.previous)) 换到 \(workspaceDisplayName(pending.target))。"
+                 + "agent 会话会按新目录重建：agent 会失去当前上下文，正在生成的回复会中断；"
+                 + "对话记录仍留在窗口里。终端 shell 不重启，只提示目录已变。")
         }
     }
 
@@ -427,7 +457,7 @@ struct MainSplitView: View {
                     // 切会话的手应该落在这里。侧栏从此不再提「终端」。
                     TerminalTabBar(
                         sessions: sessions,
-                        onNewSSH: { showNewSSHSession = true },
+                        onNewSSH: { sshSheet = SSHSheetRequest(prefill: nil) },
                         onError: { conversation.appendSystem($0) }
                     )
                     Divider()
@@ -438,10 +468,18 @@ struct MainSplitView: View {
                     ZStack {
                         ForEach(sessions.sessions) { session in
                             let isActive = session.id == sessions.activeSessionID
-                            TerminalPanel(session: session, onRunCapture: { output in
-                                guard let command = pendingTerminalCommand else { return }
-                                feedTerminalOutputBackToAgent(command: command, output: output)
-                            })
+                            TerminalPanel(
+                                session: session,
+                                onRunCapture: { output in
+                                    guard let command = pendingTerminalCommand else { return }
+                                    feedTerminalOutputBackToAgent(command: command, output: output)
+                                },
+                                // 「编辑目标」：打开预填了该会话目标的表单，
+                                // 连接成功后旧会话由表单自己关闭（替换语义）。
+                                onEditSSHTarget: { failed in
+                                    sshSheet = SSHSheetRequest(prefill: failed)
+                                }
+                            )
                             .opacity(isActive ? 1 : 0)
                             .allowsHitTesting(isActive)
                         }
@@ -985,39 +1023,65 @@ struct MainSplitView: View {
 
     // MARK: - 操作
 
+    /// 应用侧栏里的工作区路径。
+    ///
+    /// 真的换目录且 agent 已连接时**先确认**：切换会用新 cwd 重建会话，
+    /// 正在生成的回复会中断。其余调用方（「按当前工作区重新连接」、
+    /// 演示模式）路径没变，直接走重建，不该被一个确认框拦一下。
     private func applyWorkspace() {
         let standardized = URL(fileURLWithPath: workspacePath).standardizedFileURL.path
+        let previous = sidecar.workspaceRoot.path
+        let changed = SidecarService.canonicalPath(previous)
+            != SidecarService.canonicalPath(standardized)
+        guard changed, case .ready = sidecar.status, !sidecar.isDemoMode else {
+            commitWorkspaceSwitch(to: standardized, reconnect: true)
+            return
+        }
+        // 只改视图里的待选路径，不碰 sidecar / conversation / 终端：
+        // 用户取消时这三个必须保持原样。
+        workspacePath = standardized
+        pendingWorkspaceSwitch = PendingWorkspaceSwitch(target: standardized, previous: previous)
+    }
+
+    /// 真正落盘并重建会话。确认之后才走到这里。
+    private func commitWorkspaceSwitch(to standardized: String, reconnect: Bool) {
         workspacePath = standardized
         sidecar.workspaceRoot = URL(fileURLWithPath: standardized)
         conversation.workspaceRoot = standardized
         // 不再重启 shell：切工作区不该把正在跑的构建/ssh 一起干掉。
-        // 终端只记住新目录，由工具条上的"同步目录"按钮决定何时注入 cd。
+        // 终端只记住新目录，由「更多」里的同步按钮决定何时注入 cd。
         terminal.workspaceChanged(to: URL(fileURLWithPath: standardized))
         // 已连接时切换工作区需要用新 cwd 重建会话。走 reconnect：它会把重建窗口
         // 内到达的消息排进队列（而不是撞上 stopped 丢掉）。
-        if case .ready = sidecar.status {
+        if reconnect, case .ready = sidecar.status {
             Task { await sidecar.reconnect() }
         }
     }
 
+    /// 取消切换：只还原侧栏显示的路径（其余状态从未被改过）。
+    private func cancelWorkspaceSwitch() {
+        guard let pending = pendingWorkspaceSwitch else { return }
+        workspacePath = pending.previous
+        pendingWorkspaceSwitch = nil
+    }
+
+    /// 确认框里给用户看的目录名：完整路径在标题栏副标题里已经有，这里只要名字。
+    private func workspaceDisplayName(_ path: String) -> String {
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        return name.isEmpty ? path : name
+    }
+
     /// 引导页选完工作区后落盘。
     ///
-    /// `restart` 只在「稍后设置」离开引导时为真：保存配置的路径会自己 stop+start，
-    /// 这里再重启一次会与它并发（一个 start 被 isBusy 挡掉，最终可能停在 stopped）。
+    /// 引导页本身就是一次显式确认，这里不再叠一层对话框；只有「真的换了目录 +
+    /// 真实连接」才重建（否则点一下「稍后设置」就把当前会话断掉，或把演示连接
+    /// 变成 needsKey）。
     private func applyOnboardingWorkspace(restart: Bool) {
         let standardized = URL(fileURLWithPath: workspacePath).standardizedFileURL.path
         let changed = SidecarService.canonicalPath(sidecar.workspaceRoot.path)
             != SidecarService.canonicalPath(standardized)
-        workspacePath = standardized
-        sidecar.workspaceRoot = URL(fileURLWithPath: standardized)
-        conversation.workspaceRoot = standardized
-        terminal.workspaceChanged(to: URL(fileURLWithPath: standardized))
-        // 只在「真的换了目录 + 真实连接」时重建：
-        // - 没换目录就重启一次，等于点一下「稍后设置」就把当前会话断掉；
-        // - 演示连接没有工作区语义（也没有终端工具），重启只会把它变成 needsKey。
-        guard restart, changed, !sidecar.isDemoMode else { return }
-        guard case .ready = sidecar.status else { return }
-        Task { await sidecar.reconnect() }
+        commitWorkspaceSwitch(to: standardized,
+                              reconnect: restart && changed && !sidecar.isDemoMode)
     }
 
     private func chooseWorkspace() {
@@ -1083,4 +1147,26 @@ struct MainSplitView: View {
         try? modelContext.save()
         loadRules()
     }
+}
+
+/// 新建 / 编辑 SSH 会话的表单请求。
+///
+/// `prefill == nil` = 新建；非 nil = 从失败面板「编辑目标」进来，表单预填目标
+/// 并在连接成功后关掉那条失败会话。用一个 `Identifiable` item 承载两种情况，
+/// 是为了让同一时刻只有一个表单实例（两个 `sheet` 修饰符在 macOS 上会互相抢）。
+private struct SSHSheetRequest: Identifiable {
+    let id = UUID()
+    let prefill: TerminalSession?
+}
+
+/// 待确认的工作区切换。
+///
+/// 同时记住切换前的路径：取消时要把侧栏显示的路径还原回去——确认前
+/// 只改了这一个视图状态，sidecar / 对话 / 终端都还没被碰过。
+private struct PendingWorkspaceSwitch: Identifiable {
+    let id = UUID()
+    /// 目标目录（已标准化）。
+    let target: String
+    /// 切换前的已应用目录。
+    let previous: String
 }

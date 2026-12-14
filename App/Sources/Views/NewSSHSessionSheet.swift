@@ -30,9 +30,28 @@ struct NewSSHSessionSheet: View {
     @State private var existingPassword = false
     @State private var errorText: String?
 
+    /// 从失败会话「编辑目标」进来时要替换掉的那条会话；nil = 全新表单。
+    private let editingSessionID: UUID?
+
+    /// 预填只搬**目标字段**，不搬密码：密码的来源是 Keychain，表单里
+    /// 「留空沿用已保存的密码」本来就是那个语义。
+    init(prefill: TerminalSession? = nil) {
+        editingSessionID = prefill?.id
+        let target = prefill?.sshTarget
+        let displayName = target?.displayName ?? ""
+        // 名称等于 user@host 时等于没起名，留空让占位符接管。
+        _name = State(initialValue: prefill?.label == displayName ? "" : (prefill?.label ?? ""))
+        _host = State(initialValue: target?.host ?? "")
+        _port = State(initialValue: target.map { String($0.port) } ?? "22")
+        _username = State(initialValue: target?.username ?? "")
+        _identityPath = State(initialValue: target?.identityFilePath ?? "")
+        _jumpHost = State(initialValue: target?.jumpHost ?? "")
+        _remoteDirectory = State(initialValue: prefill?.remoteWorkingDirectory ?? "")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("新建 SSH 会话")
+            Text(editingSessionID == nil ? "新建 SSH 会话" : "编辑 SSH 目标")
                 .font(.headline)
 
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 10) {
@@ -190,6 +209,11 @@ struct NewSSHSessionSheet: View {
             root: FileManager.default.homeDirectoryForCurrentUser,
             remoteDirectory: remoteDirectory.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         )
+        // 「编辑目标」是替换而不是新增：失败的那个标签留着只会多一条死会话，
+        // 用户还得自己记得去关。新会话已经激活，这里只清掉旧的。
+        if let editingSessionID {
+            sessions.close(editingSessionID)
+        }
         dismiss()
     }
 
