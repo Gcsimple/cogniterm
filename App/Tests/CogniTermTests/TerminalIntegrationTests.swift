@@ -497,6 +497,52 @@ final class TerminalIntegrationTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 500_000_000)
     }
 
+    // MARK: - 注入门控（半行输入 / 前台作业 / 捕获中）
+
+    /// 半行输入门控：用户敲了半行没回车时，agent 的命令必须排队
+    /// （直接写会把两行拼成一条），回车后自动注入并正常回喂。
+    ///
+    /// macOS 真机项：前台作业门（`tcgetpgrp`）不在这条测试里断言——
+    /// zsh 交还前台进程组有 1~1.6 秒滞后，断言它只会得到一条时快时慢的用例。
+    func testInjectionWaitsForUnsubmittedHalfLineThenRuns() async throws {
+        let session = TerminalSession()
+        let view = makeView()
+        session.start(root: URL(fileURLWithPath: NSTemporaryDirectory()))
+        view.terminalDelegate = SessionWiringDelegate(session: session)
+        session.attach(view)
+        view.setFrameSize(NSSize(width: 800, height: 400))
+
+        for _ in 0..<50 {
+            if session.status.isRunning { break }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        XCTAssertTrue(session.status.isRunning, "shell 应已启动：\(session.statusText)")
+
+        // 半行输入（不含回车）→ 影子缓冲区非空 → 第一道门关上。
+        session.send(ArraySlice(Array("echo HALF".utf8)))
+
+        let delivered = expectation(description: "回车后排队命令自动注入")
+        session.runCommandCaptured("echo QUEUED_MARK") { captured in
+            XCTAssertTrue(captured.contains("QUEUED_MARK"),
+                          "注入的输出应回喂，实际：\(captured)")
+            delivered.fulfill()
+        }
+        XCTAssertEqual(session.injectionBlock, TerminalInjectionBlock.unsubmittedInput)
+        XCTAssertEqual(session.pendingInjectionCount, 1, "命令应进入等待队列")
+        XCTAssertEqual(session.runState, .idle, "排队期间不应显示为正在捕获")
+
+        // 用户按下 ↵：半行被提交，门打开，排队命令立刻注入。
+        session.send(ArraySlice([0x0D]))
+        await fulfillment(of: [delivered], timeout: 15)
+
+        XCTAssertEqual(session.pendingInjectionCount, 0)
+        XCTAssertNil(session.injectionBlock)
+
+        // 交互 shell 不会自己退：注入 exit 让测试进程干净收尾。
+        session.runCommandCaptured("exit") { _ in }
+        try? await Task.sleep(nanoseconds: 500_000_000)
+    }
+
     /// 「发送当前屏幕」：取活跃缓冲区末尾 N 行，剥掉右侧列宽填充、掐掉首尾空行。
     ///
     /// 判据落在 quote store 的**实际文本**上——getBufferAsData 会把每行补齐到

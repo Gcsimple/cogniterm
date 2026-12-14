@@ -193,10 +193,12 @@ private final class TerminalOutputPump: @unchecked Sendable {
         }
         let notify = !viewingHistory
         // 捕获期（「在终端运行」）同时记录原文与最后输出时刻，供收敛判定。
+        // 记录走**有界**缓冲：`cat 大文件`/`yes` 这类输出能吐几百 MB，
+        // 无界拼接会把内存吃满（见 BoundedOutputBuffer）。
         let shouldRecord = recording
         if shouldRecord {
             lastOutputDate = Date()
-            recordedText += String(decoding: data, as: UTF8.self)
+            capture.append(data)
         }
         lock.unlock()
         if notify { onUnseenWhileAway?() }
@@ -210,7 +212,7 @@ private final class TerminalOutputPump: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         recording = true
-        recordedText = ""
+        capture.reset()
         lastOutputDate = nil
     }
 
@@ -221,8 +223,8 @@ private final class TerminalOutputPump: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         recording = false
-        let result = (recordedText, lastOutputDate != nil)
-        recordedText = ""
+        let result = (capture.text(), lastOutputDate != nil)
+        capture.reset()
         lastOutputDate = nil
         return result
     }
@@ -238,7 +240,7 @@ private final class TerminalOutputPump: @unchecked Sendable {
     private var viewingHistory = true
     private var onUnseenWhileAway: (@Sendable () -> Void)?
     private var recording = false
-    private var recordedText = ""
+    private var capture = BoundedOutputBuffer()
     private var lastOutputDate: Date?
 }
 
@@ -350,6 +352,11 @@ final class TerminalSession: ObservableObject, Identifiable {
     var onRemoteDirectoryChanged: (() -> Void)?
     /// 「在终端运行」的运行时状态。审批卡出口见 `runCommandCaptured`。
     @Published private(set) var runState: TerminalRunState = .idle
+    /// 注入门控当前挡住命令的原因（nil = 没有排队，或队列刚被清空）。
+    /// 非 nil 时 `pendingInjectionCount` 一定 > 0，终端面板顶部显示「终端正忙」。
+    @Published private(set) var injectionBlock: TerminalInjectionBlock?
+    /// 等待注入的 agent 命令条数（有界队列）。
+    @Published private(set) var pendingInjectionCount = 0
     @Published private(set) var fontSize: CGFloat = terminalFontSizes[defaultTerminalFontSizeIndex]
     /// 工作区切走了，但终端还停在旧目录。非 nil 时工具条上的同步按钮会高亮。
     @Published private(set) var pendingDirectorySync: String?
@@ -417,6 +424,15 @@ final class TerminalSession: ObservableObject, Identifiable {
     private(set) var workspaceRoot: URL?
 
     private nonisolated let pump = TerminalOutputPump()
+    /// 门控挡住时排队的注入请求。有界：队满直接回喂一条明确失败，
+    /// 不让批准过的命令在无人知晓的情况下消失。
+    private var pendingInjections = BoundedQueue<PendingInjection>(capacity: 8)
+    /// 排队期间的重试任务（400ms 一次，只在队列非空时存在）。
+    private var injectionRetryTask: Task<Void, Never>?
+    private struct PendingInjection {
+        let command: String
+        let onCapture: @MainActor (String) -> Void
+    }
     private weak var view: TerminalView?
     private var pty: PseudoTerminal?
     private var fontSizeIndex = defaultTerminalFontSizeIndex
@@ -487,6 +503,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         convergenceTask?.cancel()
         convergenceTask = nil
         runState = .idle
+        cancelPendingInjections("终端面板已关闭，排队中的命令没有执行。请重新发起请求。")
         // 视图要没了，焦点状态必须跟着清：否则菜单里的 ⌘K/⌘R 会一直对着一个
         // 已经不在界面上的终端生效（典型触发：关掉窗口后还在原窗口位置按快捷键）。
         TerminalFocus.shared.setFocused(false)
@@ -599,6 +616,10 @@ final class TerminalSession: ObservableObject, Identifiable {
         petInput.consume(data)
         pty?.write(Data(data))
         refreshPetSuggestions()
+        // 用户按了 ↵（半行输入门刚打开）就不该再等 400ms 轮询：立刻注入队首。
+        if !pendingInjections.isEmpty {
+            drainPendingInjectionIfPossible()
+        }
     }
 
     // MARK: 宠物补全
@@ -859,12 +880,38 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// 2 秒 tick 检查；5 分钟硬超时兜住交互式命令（vim/ssh 永远不静默）。
     /// 等不及可以 `flushRunCapture`（立即回喂已有输出）或 `skipRunCapture`（丢弃）。
     ///
+    /// 注入前三道门（见 `TerminalInjectionGate`）：没有未提交的半行、没有前台
+    /// 作业、没有正在捕获的命令。任何一条不满足就进有界队列，终端面板顶部的
+    /// 「终端正忙」条会说明原因和排队条数，门一开按批准顺序自动注入。
+    ///
     /// - Parameter command: 审批卡给出的命令文本（已经 ToolCallTracker 补给）。
     /// - Parameter onCapture: 主线程回调，参数是剥净 ANSI、截断过的输出文本。
     func runCommandCaptured(
         _ command: String,
         onCapture: @escaping @MainActor (String) -> Void
     ) {
+        guard pty != nil else {
+            noteDiagnostic("[terminal] 终端未就绪，无法在终端运行命令")
+            onCapture("")
+            return
+        }
+        // 队列里已经有人在等：先把队首放出去（门若已开），保持批准顺序；
+        // 否则新命令会插到已排队的命令前面。
+        if !pendingInjections.isEmpty {
+            drainPendingInjectionIfPossible()
+        }
+        // 三道门：上一条还在捕获 / 用户有没提交的半行 / 前台有作业。
+        // 不满足就排队——硬写会把 agent 的命令打进 vim、ssh 密码提示之类的地方。
+        if let block = currentInjectionBlock() {
+            enqueueInjection(command, onCapture: onCapture, block: block)
+            return
+        }
+        inject(command, onCapture: onCapture)
+    }
+
+    /// 真正把一行命令写进 PTY 并开始捕获。
+    private func inject(_ command: String,
+                        onCapture: @escaping @MainActor (String) -> Void) {
         guard let pty else {
             noteDiagnostic("[terminal] 终端未就绪，无法在终端运行命令")
             onCapture("")
@@ -905,6 +952,92 @@ final class TerminalSession: ObservableObject, Identifiable {
         }
     }
 
+    // MARK: 注入门控（三道门 + 有界排队）
+
+    /// 当前挡住注入的第一个原因。半行输入只看影子缓冲区有没有内容：
+    /// 它可能因为 shell 补全/历史召回而 `.stale`（内容不可信），但"非空"
+    /// 这个事实本身是可靠的——有内容就说明用户这一行还没提交。
+    private func currentInjectionBlock() -> TerminalInjectionBlock? {
+        TerminalInjectionGate.block(
+            hasUnsubmittedInput: !petInput.isEmpty,
+            hasForegroundJob: pty?.hasForegroundJob ?? false,
+            isCapturingOutput: isCapturingCommand
+        )
+    }
+
+    private func enqueueInjection(_ command: String,
+                                  onCapture: @escaping @MainActor (String) -> Void,
+                                  block: TerminalInjectionBlock) {
+        let pending = PendingInjection(command: command, onCapture: onCapture)
+        guard pendingInjections.enqueue(pending) else {
+            let message = "终端正忙（\(block.userMessage)），排队已满（最多 \(pendingInjections.capacity) 条），这条命令没有执行。请等终端空闲后重试。"
+            noteDiagnostic("[terminal] \(message)")
+            onCapture(message)
+            return
+        }
+        injectionBlock = block
+        pendingInjectionCount = pendingInjections.count
+        noteDiagnostic("[terminal] 终端正忙（\(block.userMessage)），命令已排队：\(command)")
+        scheduleInjectionDrain()
+    }
+
+    /// 400ms 轮询一次门控。只在队列非空时存在，队列清空后自行退出。
+    private func scheduleInjectionDrain() {
+        guard injectionRetryTask == nil else { return }
+        injectionRetryTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self, !self.pendingInjections.isEmpty else { break }
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                guard !Task.isCancelled else { break }
+                self.drainPendingInjectionIfPossible()
+            }
+            // 被 cancel 时不动 injectionRetryTask：cancel 方已经把它置 nil，
+            // 之后可能又起了新任务，这里再清会把新任务弄丢。
+            guard let self, !Task.isCancelled else { return }
+            self.injectionRetryTask = nil
+            self.syncInjectionState()
+        }
+    }
+
+    /// 门开了就取队首注入一条；下一条要等这次的捕获结束（捕获中本身是门）。
+    private func drainPendingInjectionIfPossible() {
+        guard !pendingInjections.isEmpty else {
+            syncInjectionState()
+            return
+        }
+        if let block = currentInjectionBlock() {
+            injectionBlock = block
+            pendingInjectionCount = pendingInjections.count
+            return
+        }
+        guard let next = pendingInjections.dequeue() else { return }
+        pendingInjectionCount = pendingInjections.count
+        inject(next.command, onCapture: next.onCapture)
+        // inject 之后门一定因为「捕获中」重新关上；把原因同步给界面，
+        // 避免队列还有条目却显示成没有原因的忙碌状态。
+        injectionBlock = pendingInjections.isEmpty ? nil : currentInjectionBlock()
+    }
+
+    /// 清空排队并逐个回调，保证每个批准过的命令都有明确答复（不静默消失）。
+    private func cancelPendingInjections(_ reason: String) {
+        injectionRetryTask?.cancel()
+        injectionRetryTask = nil
+        let pending = pendingInjections.elements
+        pendingInjections.removeAll()
+        injectionBlock = nil
+        pendingInjectionCount = 0
+        guard !pending.isEmpty else { return }
+        noteDiagnostic("[terminal] \(reason)")
+        for item in pending {
+            item.onCapture(reason)
+        }
+    }
+
+    private func syncInjectionState() {
+        pendingInjectionCount = pendingInjections.count
+        if pendingInjections.isEmpty { injectionBlock = nil }
+    }
+
     /// 「立即回喂」：不等静默，把当前已捕获的输出发出去（长构建中途想看中间态时用）。
     func flushRunCapture(onCapture: @escaping @MainActor (String) -> Void) {
         convergenceTask?.cancel()
@@ -937,7 +1070,14 @@ final class TerminalSession: ObservableObject, Identifiable {
         }
         let truncated: String
         if text.count > 4000 {
-            truncated = String(text.prefix(4000)) + "\n…（输出过长，已截断到前 4000 字符）"
+            // 与有界缓冲同一个取舍：头（命令回显、最初的报错）+ 尾（退出状态、
+            // 最终结论）才是有诊断价值的部分，中间整段省略。
+            let head = text.prefix(2000)
+            let tail = text.suffix(2000)
+            let omitted = text.count - 4000
+            truncated = String(head)
+                + "\n…（输出过长，已省略 \(omitted) 字符）…\n"
+                + String(tail)
         } else {
             truncated = text
         }
@@ -1268,6 +1408,11 @@ final class TerminalSession: ObservableObject, Identifiable {
         terminal.onExit = { [weak self] code in
             Task { @MainActor in self?.shellExited(code: code, generation: generation) }
         }
+        // 写入失败（EAGAIN 超时/EBADF）不能静默：至少留一条诊断，用户查
+        // 「命令为什么没反应」时能对上时间点。
+        terminal.onWriteError = { [weak self] message in
+            Task { @MainActor in self?.noteDiagnostic("[terminal] \(message)") }
+        }
         // 新进程 = 新的一次认证机会。
         didAutoFillPassword = false
 
@@ -1288,6 +1433,8 @@ final class TerminalSession: ObservableObject, Identifiable {
     private func stop() {
         // 先作废旧代际，再杀进程：否则旧 shell 退出时残留的输出会混进新会话。
         pump.begin()
+        // 排队中的命令属于这条 shell；重启/关闭后注入的位置已经不存在了。
+        cancelPendingInjections("终端已重启，排队中的命令没有执行。请重新发起请求。")
         pty?.terminate()
         pty?.forceKill()
         pty = nil
@@ -1308,6 +1455,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         // 被 restart 顶掉的旧 shell：它的 onExit 会晚到，必须丢。
         guard generation == pump.current else { return }
         pty = nil
+        cancelPendingInjections("终端 shell 已退出，排队中的命令没有执行。重启 shell 后请重新发起请求。")
         status = .exited(code: code)
         view?.feed(text: "\r\n\u{1b}[2m[shell 已退出，退出码 \(code)]\u{1b}[0m\r\n")
     }
@@ -1610,6 +1758,11 @@ struct TerminalPanel: View {
             } else if case .captured(let lines) = session.runState {
                 capturedBar(lines: lines)
             }
+            // 注入门控挡住了 agent 的命令：说清原因和排队条数，而不是让审批卡
+            // 那边干等 55 秒后报「终端就绪超时」。
+            if session.pendingInjectionCount > 0 {
+                injectionBusyBar
+            }
             if !session.status.isRunning {
                 Divider()
                 stoppedBar
@@ -1670,6 +1823,26 @@ struct TerminalPanel: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(Color.orange.opacity(0.12))
+    }
+
+    /// 注入门控挡住的提示：原因 + 排队条数。门一开按批准顺序自动注入，
+    /// 所以这里不提供「强行注入」按钮（那正是会打进 vim/ssh 的路径）。
+    private var injectionBusyBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "hourglass")
+                .foregroundStyle(.orange)
+            Text("终端正忙：\(session.injectionBlock?.userMessage ?? "暂时不能注入命令")")
+                .font(.caption)
+                .lineLimit(1)
+            Text("\(session.pendingInjectionCount) 条命令已排队")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.10))
+        .help("终端空闲后（没有半行输入、前台作业或正在收集的输出）会按批准顺序自动注入 agent 的命令")
     }
 
     /// 已回喂确认。3 秒后自动收起（和 bell 提示同款的短反馈）。
