@@ -24,7 +24,7 @@ final class SidecarService: ObservableObject {
             case .stopped: return "未连接"
             case .starting: return "启动中…"
             case .ready: return "已连接"
-            case .needsKey: return "需要 API Key（首次使用）"
+            case .needsKey: return "需要配置模型（首次使用）"
             case .failed(let reason): return "连接失败：\(reason)"
             }
         }
@@ -52,8 +52,13 @@ final class SidecarService: ObservableObject {
     ///   session/new 的响应 → resume 的响应 → `config_option_update` 通知
     /// 也从不本地"猜"：切换成功与否以服务端返回的整份状态为准。
     @Published private(set) var configOptions: [SessionConfigOption] = []
-    /// 首次使用且 Keychain 无 Key 时置真，驱动 Onboarding 弹窗。
+    /// 首次使用且默认模型没有可用凭据 / 端点时置真，驱动 Onboarding 弹窗。
     @Published var needsOnboarding: Bool = false
+    /// 当前连接是否指向演示对端（LoopbackTransport + DemoPeer）。
+    ///
+    /// 界面据此常驻「演示」标识：演示回复看起来和真实模型一样，不标出来
+    /// 用户会以为 agent 真的连上了模型（实际没有终端工具、也不发网络请求）。
+    @Published private(set) var isDemoMode: Bool = false
     @Published var diagnostics: [String] = []
     /// 当前生效设置（start 时读）；改动后需重连才作用于 sidecar。
     @Published private(set) var settings: Settings = Settings()
@@ -254,6 +259,7 @@ final class SidecarService: ObservableObject {
     // MARK: - 零配置启动
 
     /// App 首启入口：dsh 首启自行初始化 profile；凭据齐备直连，否则弹一次 Onboarding。
+    /// 用户选过「稍后设置」就不再自动弹（主界面保留「打开配置引导」入口）。
     func bootstrap() async {
         let fm = FileManager.default
         try? fm.createDirectory(at: dshHomeDirectory, withIntermediateDirectories: true)
@@ -261,27 +267,72 @@ final class SidecarService: ObservableObject {
             await start()
         } else {
             status = .needsKey
-            needsOnboarding = true
+            // 「稍后设置」过就不再每次启动都弹：用户已经看过引导，主界面留了入口。
+            needsOnboarding = !isOnboardingDeferred
         }
     }
 
-    /// Onboarding/设置页保存 Key 后立即连接。
-    func saveKeyAndConnect(_ key: String) async {
+    /// Onboarding 保存 Key 后立即连接。
+    ///
+    /// 返回是否连上；**不自行关闭引导**——连接失败时调用方要把错误留在引导页里，
+    /// 直接关掉的话用户只看到侧栏一行「连接失败」，不知道是 Key 的问题还是环境的问题。
+    @discardableResult
+    func saveKeyAndConnect(_ key: String) async -> Bool {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
         do {
             try keychain.save(trimmed)
         } catch {
             status = .failed("Keychain 写入失败：\(error)")
-            return
+            return false
         }
-        needsOnboarding = false
-        await start()
+        // 重新打开引导改 Key 时旧连接还在：先停再起，否则 start() 的 isBusy 会直接返回，
+        // 用户看到的仍是旧凭据建立的连接。
+        await reconnect()
+        guard case .ready = status else { return false }
+        completeOnboarding()
+        return true
     }
 
     func enterDemo() async {
-        needsOnboarding = false
         await startDemo()
+        guard case .ready = status else { return }
+        // 演示也是「已经做过选择」：记成稍后设置，避免下次启动又自动弹引导。
+        deferOnboarding()
+    }
+
+    // MARK: - 引导的关闭与恢复
+
+    /// 用户主动「稍后设置」/关闭引导后记住，下次启动不再自动弹（主界面仍有入口）。
+    private static let onboardingDeferredKey = "cogniterm.onboarding.deferred"
+
+    var isOnboardingDeferred: Bool {
+        UserDefaults.standard.bool(forKey: Self.onboardingDeferredKey)
+    }
+
+    /// 关闭引导但不配置：保留连接状态，主界面显示「打开配置引导」入口。
+    func deferOnboarding() {
+        UserDefaults.standard.set(true, forKey: Self.onboardingDeferredKey)
+        needsOnboarding = false
+    }
+
+    /// 完成一次真实配置（DeepSeek Key / 自定义端点）：清掉「稍后设置」标记。
+    func completeOnboarding() {
+        UserDefaults.standard.set(false, forKey: Self.onboardingDeferredKey)
+        needsOnboarding = false
+    }
+
+    /// 引导里选出的默认模型要立即成为启动缺省值（下次 start 读 settings）。
+    func setDefaultModel(_ selection: DefaultModelSelection) {
+        var copy = settings
+        copy.defaultModel = selection
+        update(settings: copy)
+    }
+
+    /// 用当前设置重建连接（引导保存配置、或已连接时切换工作区后调用）。
+    func reconnect() async {
+        await stop()
+        await start()
     }
 
     /// 设置变更（审批模式 / sidecar 沙箱 / 遥测 / 默认模型）。立即生效的部分同步到 UI，
@@ -344,6 +395,7 @@ final class SidecarService: ObservableObject {
 
     func start() async {
         guard !isBusy else { return }
+        isDemoMode = false
 
         guard canStart else {
             status = .needsKey
@@ -563,7 +615,9 @@ final class SidecarService: ObservableObject {
         do {
             try await demoClient.start(serverHandler: broker)
             try await handshake(demoClient)
+            isDemoMode = true
         } catch {
+            isDemoMode = false
             status = .failed("演示对端启动失败：\(error)")
         }
     }
@@ -579,6 +633,7 @@ final class SidecarService: ObservableObject {
         }
         client = nil
         demoPeer = nil
+        isDemoMode = false
         sessionID = nil
         // 终端 MCP server **不随 stop 关闭**：它服务的是"App 生命周期内的所有
         // 会话"而不是单个 sidecar 连接。重新连接时 start() 幂等复用同一监听

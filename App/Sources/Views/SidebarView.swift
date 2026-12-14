@@ -124,6 +124,16 @@ struct SidebarView: View {
                 .fill(statusColor)
                 .frame(width: 8, height: 8)
 
+            if sidecar.isDemoMode {
+                Text("演示")
+                    .font(.system(size: 9, weight: .semibold))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.orange.opacity(0.18)))
+                    .foregroundStyle(.orange)
+                    .help("演示模式：回复来自内置对端，不连接真实模型")
+            }
+
             Button {
                 showContextDetails.toggle()
             } label: {
@@ -151,7 +161,7 @@ struct SidebarView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help("设置（⌘,）：API Key、默认模型、审批与沙箱")
+            .help("设置（⌘,）：API Key、模型端点、默认模型、审批与沙箱")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -176,7 +186,7 @@ struct SidebarView: View {
                     showContextDetails = false
                     sidecar.needsOnboarding = true
                 } label: {
-                    Label("设置 API Key…", systemImage: "key")
+                    Label("打开配置引导…", systemImage: "key")
                 }
             case .starting, .ready:
                 Button(role: .destructive) {
@@ -208,6 +218,17 @@ struct SidebarView: View {
             }
             .disabled(sidecar.status == .starting)
             .help("工作区是启动参数（WORKSPACE_ROOT + 内层沙箱 cwd），改完必须重建才生效")
+
+            // 已连接（含演示）时也保留引导入口：演示模式不配置模型，用户随时
+            // 可能想切到真实 DeepSeek / 自定义端点。
+            if !isNeedsKey {
+                Button {
+                    showContextDetails = false
+                    sidecar.needsOnboarding = true
+                } label: {
+                    Label("打开配置引导…", systemImage: "sparkles")
+                }
+            }
 
             SettingsLink {
                 Label("设置…", systemImage: "gearshape")
@@ -579,13 +600,18 @@ struct SidebarView: View {
         }
     }
 
+    private var isNeedsKey: Bool {
+        if case .needsKey = sidecar.status { return true }
+        return false
+    }
+
     /// 头一行只放状态本身：`failed` 的完整原因太长，塞进弹层。
     private var shortStatus: String {
         switch sidecar.status {
         case .stopped: return "未连接"
         case .starting: return "启动中…"
         case .ready: return "已连接"
-        case .needsKey: return "需要 API Key"
+        case .needsKey: return "需要配置模型"
         case .failed: return "连接失败"
         }
     }

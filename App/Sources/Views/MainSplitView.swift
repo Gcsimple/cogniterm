@@ -216,7 +216,11 @@ struct MainSplitView: View {
             conversation.setApplicationActive(false)
         }
         .sheet(isPresented: $sidecar.needsOnboarding) {
-            OnboardingView(sidecar: sidecar)
+            OnboardingView(
+                sidecar: sidecar,
+                workspacePath: $workspacePath,
+                onWorkspaceApplied: applyOnboardingWorkspace
+            )
         }
         .sheet(isPresented: $showNewSSHSession) {
             NewSSHSessionSheet()
@@ -275,6 +279,8 @@ struct MainSplitView: View {
     private func detailContent(availableHeight: CGFloat) -> some View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
+                demoModeBanner
+                setupNeededBanner
                 cwdDivergenceBar
                 TrajectoryView(conversation: conversation,
                                onRunCommand: runCommandFromMessage)
@@ -355,6 +361,60 @@ struct MainSplitView: View {
                 // 否则每次展开都凭空多出 26pt 挤掉对话区。
                 .frame(height: resolvedTerminalHeight(availableHeight: availableHeight))
             }
+        }
+    }
+
+    /// 演示模式常驻标识。
+    ///
+    /// 放在对话区顶部而不是侧栏角落：演示回复和真实模型长得一样，用户必须
+    /// 一眼能看出当前没连真实模型（也没有 run_in_terminal 工具）。
+    @ViewBuilder
+    private var demoModeBanner: some View {
+        if sidecar.isDemoMode {
+            HStack(spacing: 6) {
+                Image(systemName: "wand.and.stars")
+                Text("演示模式")
+                    .font(.caption.weight(.semibold))
+                Text("回复来自内置对端，不连接真实模型，也没有终端工具")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.orange)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(Color.orange.opacity(0.12))
+        }
+    }
+
+    /// 用户「稍后设置」关掉引导后的常驻入口。
+    ///
+    /// 只在 `needsKey` 且引导已关闭时出现：一旦连接成功（或进入演示）就消失。
+    @ViewBuilder
+    private var setupNeededBanner: some View {
+        if case .needsKey = sidecar.status, !sidecar.needsOnboarding {
+            HStack(spacing: 8) {
+                Image(systemName: "key")
+                    .foregroundStyle(.orange)
+                Text("还没有可用的模型配置")
+                    .font(.caption.weight(.semibold))
+                Text("可以现在配置，或先用演示模式体验。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button("进入演示模式") {
+                    Task { await sidecar.enterDemo() }
+                }
+                .controlSize(.small)
+                Button("打开配置引导…") {
+                    sidecar.needsOnboarding = true
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.yellow.opacity(0.12))
         }
     }
 
@@ -731,6 +791,26 @@ struct MainSplitView: View {
                 await sidecar.start()
             }
         }
+    }
+
+    /// 引导页选完工作区后落盘。
+    ///
+    /// `restart` 只在「稍后设置」离开引导时为真：保存配置的路径会自己 stop+start，
+    /// 这里再重启一次会与它并发（一个 start 被 isBusy 挡掉，最终可能停在 stopped）。
+    private func applyOnboardingWorkspace(restart: Bool) {
+        let standardized = URL(fileURLWithPath: workspacePath).standardizedFileURL.path
+        let changed = SidecarService.canonicalPath(sidecar.workspaceRoot.path)
+            != SidecarService.canonicalPath(standardized)
+        workspacePath = standardized
+        sidecar.workspaceRoot = URL(fileURLWithPath: standardized)
+        conversation.workspaceRoot = standardized
+        terminal.workspaceChanged(to: URL(fileURLWithPath: standardized))
+        // 只在「真的换了目录 + 真实连接」时重建：
+        // - 没换目录就重启一次，等于点一下「稍后设置」就把当前会话断掉；
+        // - 演示连接没有工作区语义（也没有终端工具），重启只会把它变成 needsKey。
+        guard restart, changed, !sidecar.isDemoMode else { return }
+        guard case .ready = sidecar.status else { return }
+        Task { await sidecar.reconnect() }
     }
 
     private func chooseWorkspace() {
