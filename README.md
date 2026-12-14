@@ -5,7 +5,7 @@
 一个把 AI agent 和终端缝进同一个窗口的 macOS 原生终端。agent 想执行的命令，最终落在**你能看见、能接管**的那个 PTY 里。
 
 ```
-macOS 14+ · Swift / SwiftUI · SwiftTerm · ACP · MCP · 无 Electron · MIT
+macOS 14+ · Xcode 16+ · Swift / SwiftUI · SwiftTerm · ACP · MCP · 无 Electron · MIT
 ```
 
 ![CogniTerm：左边是会话与上下文，右边是对话流（Markdown 与可操作的代码块），底部是 agent 与你共用的那个 PTY](docs/images/conversation.png)
@@ -128,10 +128,22 @@ macOS 14+ · Swift / SwiftUI · SwiftTerm · ACP · MCP · 无 Electron · MIT
 xattr -dr com.apple.quarantine /Applications/CogniTerm.app
 ```
 
+下载页同时提供 `.zip.sha256`。**解压前先校验**（两个文件要放在同一目录）：
+
+```bash
+cd ~/Downloads
+shasum -a 256 -c CogniTerm-<version>-macos-arm64.zip.sha256
+# CogniTerm-<version>-macos-arm64.zip: OK
+```
+
+出现 `FAILED` 或 `No such file or directory` 时不要解压，重新下载；校验通过再解压。
+
 ### 依赖
 
 - macOS 14 (Sonoma) 或更新，Apple Silicon
-- Xcode（命令行工具不足，需要完整 Xcode 编译 App 目标）
+- **Xcode 16 或更新**（命令行工具不足，需要完整 Xcode 编译 App 目标）
+  - `Packages/SwiftTerm` 是 vendored 的 `swift-tools-version:6.0` 包，旧版 Xcode 无法解析；
+    其余 5 个本地包是 `swift-tools-version:5.9`，由同一套 Swift 6 工具链编译。
 
 Node 不需要单独装——运行时随 App 一起 vendor。
 
@@ -162,18 +174,32 @@ open -b com.cogniterm.app
 scripts/run-tests.sh
 ```
 
-5 个本地包 + App 目标，共 **270** 个测试，全部通过：
+覆盖 **5 个有测试的本地包 + App 目标**：
 
-| 目标 | 用例数 |
+| 目标 | 覆盖内容 |
 |---|---|
-| `AcpClient` | 42 |
-| `TerminalCore` | 32 |
-| `App`（CogniTerm） | 141 |
-| `Persistence` | 23 |
-| `SessionLogReader` | 24 |
-| `PolicyEngine` | 8 |
+| `AcpClient` | JSON-RPC 分帧、会话配置、权限应答 |
+| `TerminalCore` | PTY、终端 profile、SSH 目标校验 |
+| `PolicyEngine` | 命令词法切分与风险标签 |
+| `Persistence` | SwiftData 模型 |
+| `SessionLogReader` | dsh 会话 JSONL 解析与重放 |
+| `App`（CogniTerm） | MCP server、会话管理、集成与视图层测试 |
+| `SwiftTerm` | vendored 上游终端引擎，**无本仓库测试**，不参与 `run-tests.sh` |
+
+测试总数与结果**以 `scripts/run-tests.sh` 的实跑输出为准**，本文不写死数字：
+脚本逐包打印 `swift test` 结果，最后用 `xcrun xctest` 跑 App 测试并打印
+`Executed <N> tests, with 0 failures`。Xcode / 依赖升级后数字变化属正常。
 
 App 测试用「编译测试 bundle + `xcrun xctest` 独立运行」的方式跑，不需要 app host——在无沙箱的常规机器上 `xcodebuild test` 也可以。
+
+### 演示模式（无需 API Key）
+
+两个入口，效果相同：
+
+- 首次启动的引导页 →「先进入演示模式」
+- 侧栏底部「进阶」→「演示模式」
+
+演示模式走 `LoopbackTransport` + `DemoPeer`，不依赖 `App/Resources/runtime`、不读 Keychain、不发真实模型请求，但会把 UI 与 ACP 协议链路完整跑一遍，适合验收界面、审批卡与代码块动作条。
 
 ---
 
@@ -276,8 +302,10 @@ Packages/
 ├── SessionLogReader/ dsh 会话日志（JSONL）解析与重放
 └── SwiftTerm/        vendored 终端引擎（上游 + 少量必要修改）
 
-scripts/              build / install / make-release / vendor-runtime / fetch-runtime / run-tests
-docs/                 设计文档（研究稿，含决策记录）
+scripts/              构建链与质量门（见 CONTRIBUTING.md）
+                      build-app / install-app / make-release / vendor-runtime /
+                      fetch-runtime / run-tests / check-docs；runtime-versions.env 钉版本
+docs/                 设计文档（研究稿、决策记录）与 releasing.md 发布清单
 ```
 
 ---
@@ -300,12 +328,29 @@ docs/                 设计文档（研究稿，含决策记录）
 - **仅 macOS / Apple Silicon**，没有跨平台计划。
 - **SSH 只是会话承载**，不含 RDP / VNC / X11 转发。
 - **会话级 cwd 不可变更**：dsh 在 `newSession` 时定死工作目录，所以终端里 `cd` 之后 agent 不会跟随——UI 只做提示与一键拉回，不会悄悄改你的上下文。
-- **不存任何凭据**：SSH 只保存书签（无密码字段），私钥口令由 `ssh` 自己提示。
+- **凭据只进 Keychain**：模型 API Key 与 SSH 登录密码（勾选「保存密码」时）存 macOS Keychain；
+  SSH 书签本身不含密码字段，未保存密码时由 `ssh` 在终端里提示。
 - **历史会话是「先看再继续」两步**：dsh 的 `session/resume` 不回放消息，直接 resume 等于恢复一段看不见的上下文。所以列表先读本地轨迹渲染预览，你确认后才在该上下文继续。列表数据也不走 ACP——`session/list` 会裁掉标题与时间，标题取自 dsh 自己写的 projcache，轨迹是 zstd 多帧，由内置 node 逐帧解压。
 - **空会话默认不列出**：dsh 每新建一次会话就落一个空目录，实测空目录占比过半（123 个里 69 个），默认折叠，需要时在「查看全部」里打开开关。
 - 构建产物是 **ad-hoc 签名**，首次打开需要在「系统设置 → 隐私与安全性」里放行。
 
 ---
+
+## 参与贡献
+
+开发环境、构建/测试命令、仓库地图与敏感区约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。提交前至少跑：
+
+```bash
+scripts/run-tests.sh
+scripts/check-docs.sh
+```
+
+CI 分两层：Ubuntu 上的文档/脚本静态检查（每次 push/PR 必跑）与 macOS 上的构建测试
+（`workflow_dispatch` 手动触发，暂不设为 required）。
+
+## 安全
+
+漏洞请不要开公开 issue，按 [SECURITY.md](SECURITY.md) 的私密渠道披露。该文件同时给出支持矩阵、敏感区与威胁模型摘要。
 
 ## License
 
