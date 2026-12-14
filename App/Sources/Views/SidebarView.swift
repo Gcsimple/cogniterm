@@ -185,7 +185,7 @@ struct SidebarView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help("设置（⌘,）：API Key、模型端点、默认模型、审批与沙箱")
+            .help("设置（⌘,）：API Key、模型、审批与安全、隐私")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -198,7 +198,7 @@ struct SidebarView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("审批：\(policyLabel) · 沙箱：\(sandboxLabel)")
+            Text("审批：\(policyLabel) · 文件访问：\(sandboxLabel)")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
 
@@ -630,7 +630,7 @@ struct SidebarView: View {
             }
 
             Divider()
-            Text("审批模式 \(policyLabel) · 沙箱 \(sandboxLabel)（在设置里改）")
+            Text("审批 \(policyLabel) · 文件访问 \(sandboxLabel)（在设置里改）")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
@@ -704,17 +704,17 @@ struct SidebarView: View {
 
     private var policyLabel: String {
         switch sidecar.settings.policyMode {
-        case .strict: return "严格"
-        case .rules: return "规则"
-        case .closed: return "闭关"
+        case .strict: return "每次询问"
+        case .rules: return "按规则"
+        case .closed: return "一律拒绝"
         }
     }
 
     private var sandboxLabel: String {
         switch sidecar.settings.sandboxMode {
         case .readOnly: return "只读"
-        case .workspaceWrite: return "工作区可写"
-        case .off: return "关闭"
+        case .workspaceWrite: return "仅工作区"
+        case .off: return "不限制"
         }
     }
 

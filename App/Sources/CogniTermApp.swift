@@ -44,8 +44,14 @@ struct CogniTermApp: App {
         Settings {
             SettingsView(sidecar: SidecarService.shared)
                 .modelContainer(container)
-                .frame(width: 480, height: 460)
+                // 最小尺寸来自内容（左侧分区 + 表单），而不是钉死的 480×460。
+                // 审批规则那几行（命令 + 工具/范围/时间 + 开关 + 删除）在 480 宽下
+                // 会挤成两行，而设置窗口本来就该允许用户拉大看长路径。
+                .frame(minWidth: 780, minHeight: 620)
         }
+        // 允许用户缩放：只给最小尺寸，不锁死宽高。
+        .defaultSize(width: 900, height: 680)
+        .windowResizability(.contentMinSize)
     }
 }
 

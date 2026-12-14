@@ -40,6 +40,7 @@
 		BF100000000000000000A02E /* SSHPasswordSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = FR100000000000000000A02E /* SSHPasswordSheet.swift */; };
 		BF100000000000000000A02F /* TerminalPanelSizing.swift in Sources */ = {isa = PBXBuildFile; fileRef = FR100000000000000000A02F /* TerminalPanelSizing.swift */; };
 		BF100000000000000000A00F /* no-telemetry.yml in Resources */ = {isa = PBXBuildFile; fileRef = FR100000000000000000A00F /* no-telemetry.yml */; };
+		BF100000000000000000A0F0 /* telemetry-on.yml in Resources */ = {isa = PBXBuildFile; fileRef = FR100000000000000000A0F0 /* telemetry-on.yml */; };
 		BF100000000000000000A014 /* cogniterm-core.patch.yml in Resources */ = {isa = PBXBuildFile; fileRef = FR100000000000000000A015 /* cogniterm-core.patch.yml */; };
 		BF100000000000000000A010 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = FR100000000000000000A010 /* Assets.xcassets */; };
 		BF100000000000000000A011 /* runtime in Resources */ = {isa = PBXBuildFile; fileRef = FR100000000000000000A011 /* runtime */; };
@@ -103,6 +104,7 @@
 		FR100000000000000000A021 /* TerminalTabBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalTabBar.swift; sourceTree = "<group>"; };
 		FR100000000000000000A020 /* SidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarView.swift; sourceTree = "<group>"; };
 		FR100000000000000000A00F /* no-telemetry.yml */ = {isa = PBXFileReference; lastKnownFileType = text.yaml; path = no-telemetry.yml; sourceTree = "<group>"; };
+		FR100000000000000000A0F0 /* telemetry-on.yml */ = {isa = PBXFileReference; lastKnownFileType = text.yaml; path = telemetry-on.yml; sourceTree = "<group>"; };
 		FR100000000000000000A015 /* cogniterm-core.patch.yml */ = {isa = PBXFileReference; lastKnownFileType = text.yaml; path = cogniterm-core.patch.yml; sourceTree = "<group>"; };
 		FR100000000000000000A010 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		FR100000000000000000A011 /* runtime */ = {isa = PBXFileReference; lastKnownFileType = folder; path = runtime; sourceTree = "<group>"; };
@@ -247,6 +249,7 @@
 			isa = PBXGroup;
 			children = (
 				FR100000000000000000A00F /* no-telemetry.yml */,
+				FR100000000000000000A0F0 /* telemetry-on.yml */,
 				FR100000000000000000A015 /* cogniterm-core.patch.yml */,
 			);
 			path = patches;
@@ -404,6 +407,7 @@
 				BF100000000000000000A00C /* sidecar.sb in Resources */,
 				BF100000000000000000A016 /* sidecar-writable.sb in Resources */,
 				BF100000000000000000A00F /* no-telemetry.yml in Resources */,
+				BF100000000000000000A0F0 /* telemetry-on.yml in Resources */,
 				BF100000000000000000A014 /* cogniterm-core.patch.yml in Resources */,
 				BF100000000000000000A010 /* Assets.xcassets in Resources */,
 				BF100000000000000000A011 /* runtime in Resources */,

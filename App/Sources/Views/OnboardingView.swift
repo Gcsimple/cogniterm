@@ -283,7 +283,7 @@ struct OnboardingView: View {
                 }
             }
 
-            Text("agent 的文件读写以这个目录为边界：目录内按其沙箱档位读写，目录外写入需要逐次审批。"
+            Text("agent 的文件读写以这个目录为边界：目录内按你设置的文件访问范围读写，目录外写入需要逐次审批。"
                  + "在终端里 cd 到别处不会改变 agent 的边界——两边是分开的。")
                 .font(.caption)
                 .foregroundStyle(.secondary)

@@ -73,6 +73,17 @@ public final class ApprovalRuleRecord {
     public var pattern: String
     public var workspaceScoped: Bool
     public var createdAt: Date
+    /// 用户是否启用这条规则（设置里可停用而不删除）。
+    ///
+    /// 可选而非非可选：SwiftData 轻量迁移要求新字段可空，否则旧 store 读不出来
+    /// 会直接退回内存库（相当于把用户的规则全丢了）。nil = 启用，
+    /// 与加这个字段之前「记住即生效」的语义一致。
+    public var enabledRaw: Bool?
+
+    public var isEnabled: Bool {
+        get { enabledRaw ?? true }
+        set { enabledRaw = newValue }
+    }
 
     public init(id: UUID = UUID(),
                 tool: String,

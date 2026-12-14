@@ -130,4 +130,30 @@ final class PersistenceTests: XCTestCase {
         XCTAssertNil(ruleSet.automaticAllow(for:
             .init(tool: "bash", command: "git push origin main")))
     }
+
+    /// 设置页可以「停用」规则而不删除：新字段对旧库是 nil（= 启用），
+    /// 停用后要能持久化，并且过滤后不再进入自动放行集合。
+    @MainActor
+    func testApprovalRuleEnabledFlagDefaultsToTrueAndPersists() throws {
+        let container = try PersistenceStack.inMemoryContainer()
+        let context = ModelContext(container)
+
+        let record = ApprovalRuleRecord(tool: "bash", pattern: "npm test *")
+        XCTAssertTrue(record.isEnabled, "旧库与新插入的规则默认启用")
+
+        context.insert(record)
+        try context.save()
+
+        record.isEnabled = false
+        try context.save()
+
+        let fetched = try context.fetch(FetchDescriptor<ApprovalRuleRecord>())
+        XCTAssertEqual(fetched.count, 1, "停用不是删除：记录仍在，用户可以再打开")
+        XCTAssertEqual(fetched.first?.isEnabled, false)
+
+        let ruleSet = RuleSet(rules: fetched.filter(\.isEnabled).map(\.asPolicyRule))
+        XCTAssertNil(ruleSet.automaticAllow(for:
+            .init(tool: "bash", command: "npm test -- --watch")),
+                     "停用的规则不能再自动放行")
+    }
 }

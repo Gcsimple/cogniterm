@@ -107,10 +107,11 @@
     workspaceRoot: !!js process.cwd()
 
 # ── 隐私：默认全关遥测 ────────────────────────────────────────
-# 注意：DSH_TELEMETRY_DISABLED 已由 SidecarService 按用户设置注入；
-# 这里额外关掉 session-log 上报插件本身（随模型请求发会话日志），
-# 双保险。用户在设置里显式开启遥测时，SidecarService 会跳过
-# --patch 的本文件并改用 App/Resources/patches/telemetry-on.yml。
+# 这一层关掉 session-log 上报插件（随模型请求发会话日志）；OTel 由
+# SidecarService 按用户设置注入的 DSH_TELEMETRY_DISABLED 控制。
+# 用户在设置里显式开启遥测时，SidecarService 会**额外叠加**
+# App/Resources/patches/telemetry-on.yml 把这个插件重新打开——
+# 本文件始终生效（它承载审批/沙箱语义），不会被跳过。
 - id: session-log-deepseek
   disabled: true
 

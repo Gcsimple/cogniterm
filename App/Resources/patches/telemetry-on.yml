@@ -1,0 +1,12 @@
+# CogniTerm 随包 --patch 覆盖层：**只在用户在设置里显式打开「发送匿名使用数据」时**叠加。
+#
+# 背景：cogniterm-core.patch.yml 默认关掉了 session-log-deepseek（不把会话轨迹
+# 随模型请求上报），启动命令还会注入 DSH_TELEMETRY_DISABLED 关掉 OTel。
+# SidecarService 在开关打开时不再注入那个环境变量，并用本文件把被 core 补丁
+# 关掉的会话日志插件重新打开——两层开关因此都由界面上同一个开关控制。
+#
+# 顺序有意义：--patch 按出现顺序叠加，本文件必须排在 core 补丁之后。
+- id: session-log-deepseek
+  disabled: false
+  config:
+    enabled: true

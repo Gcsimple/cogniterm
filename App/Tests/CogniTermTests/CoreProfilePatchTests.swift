@@ -51,6 +51,36 @@ final class CoreProfilePatchTests: XCTestCase {
             + "若哪天它开始能命中了，说明命名或打包方式变了，需要重新审视本断言")
     }
 
+    /// 遥测开关必须是**两层**都可控：core 补丁默认关掉会话日志插件，
+    /// 用户在设置里打开时必须由 telemetry-on.yml 把它重新打开；
+    /// 这个补丁还要真的打进 bundle，否则界面上开了也不会生效。
+    func testTelemetryOnPatchReEnablesSessionLogUpload() throws {
+        let app = Bundle(for: Self.self).bundleURL
+            .deletingLastPathComponent()   // PlugIns
+            .deletingLastPathComponent()   // Contents
+            .deletingLastPathComponent()   // <App>.app
+        guard app.pathExtension == "app" else {
+            return XCTFail("不是在 app 宿主布局下运行，本回归防护失效：\(app.path)")
+        }
+        let resources = app.appendingPathComponent("Contents/Resources")
+        XCTAssertNotNil(
+            SidecarService.patchURL(named: "telemetry-on.yml", in: resources),
+            "app bundle 里必须能按完整文件名解析到 telemetry-on.yml")
+
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()   // CogniTermTests
+            .deletingLastPathComponent()   // Tests
+            .deletingLastPathComponent()   // App
+            .appendingPathComponent("Resources/patches/telemetry-on.yml")
+        let text = try String(contentsOf: url, encoding: .utf8)
+        XCTAssertTrue(text.contains("id: session-log-deepseek"),
+                      "必须针对 core 补丁关掉的那个插件")
+        XCTAssertTrue(text.contains("disabled: false"),
+                      "必须显式重新打开，而不是只留一条注释")
+        XCTAssertTrue(disabledIDs(in: text).isEmpty,
+                      "开启遥测的补丁不能再关闭任何插件")
+    }
+
     /// 收编策略的唯一真相源。
     private func patchText() throws -> String {
         let url = URL(fileURLWithPath: #filePath)

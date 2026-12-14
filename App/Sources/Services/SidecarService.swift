@@ -609,11 +609,18 @@ final class SidecarService: ObservableObject {
         }
         // 顺序有意义：--patch 按出现顺序叠加，后者覆盖前者。
         arguments += ["--patch", corePatch.path]
-        // 遥测两层开关：session-log-deepseek 补丁（随模型请求上报会话日志）
-        // + DSH_TELEMETRY_DISABLED 环境变量（OTel 整体退出）。默认全关；
-        // 用户在设置里显式开启时才两个都放行。
+        // 遥测两层开关：会话日志插件（随模型请求上报轨迹）由补丁控制，
+        // OTel 由 DSH_TELEMETRY_DISABLED 控制。默认两层都关；用户在设置里
+        // 显式开启时，用 telemetry-on.yml 把 core 补丁关掉的插件重新打开，
+        // 并且不注入那个环境变量。两个开关必须同时受界面那一个开关控制，
+        // 否则会出现「界面说开了，实际只开了一半」。
         if settings.telemetryEnabled {
-            diagnostics.append("[launcher] 遥测已按用户设置启用（OTel + 会话日志上报）")
+            if let patch = Self.patchURL(named: "telemetry-on.yml") {
+                arguments += ["--patch", patch.path]
+                diagnostics.append("[launcher] 遥测已按用户设置启用（OTel + 会话日志上报）")
+            } else {
+                diagnostics.append("[launcher] 警告：未找到包内 telemetry-on.yml，本次只放行 OTel，会话日志仍关闭")
+            }
         } else {
             if let patch = noTelemetryPatchURL {
                 arguments += ["--patch", patch.path]

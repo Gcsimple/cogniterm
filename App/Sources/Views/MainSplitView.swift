@@ -35,6 +35,9 @@ struct MainSplitView: View {
     /// 静默重置回 $HOME，而 agent 的 glob 扫整个 home 必炸——TCC EPERM +
     /// 30s 超时，2026-10-17 用 5 个失败会话实证）。空串 = 首启，.task 里落默认值。
     @AppStorage("workspacePath") private var workspacePath: String = ""
+    /// 外观（设置 → 通用）。与设置窗口共享同一个 UserDefaults 键：
+    /// 设置页应用后这里立刻换色，不必重开窗口。
+    @AppStorage(AppAppearance.defaultsKey) private var appearanceRaw = AppAppearance.system.rawValue
     @State private var showDiagnostics = false
     @State private var replay: ReplayItem?
     /// 终端面板高度（**用户拖过分隔条之后**的值）。`0` = 自适应（默认）。
@@ -75,6 +78,8 @@ struct MainSplitView: View {
                 .navigationSubtitle(windowSubtitle)
         }
         .toolbar { windowToolbar }
+        // 外观只作用于 App 自己的界面（终端配色由命令行程序自己决定）。
+        .preferredColorScheme(AppAppearance(rawValue: appearanceRaw)?.colorScheme)
         .task {
             sidecar.conversation = conversation
             // 首启：落默认工作区 ~/CogniTerm（不存在则创建）。
@@ -164,7 +169,7 @@ struct MainSplitView: View {
             // Settings 是独立 Scene，除了 ⌘, 没有程序化入口，而 UI 自动化在本机被
             // TCC 挡死（osascript -10004）。改文案后要靠这一屏核对行高与换行。
             //
-            // 先试 selector（拿真窗口 → 看得到真实的 480×460 换行），没起来再退回
+            // 先试 selector（拿真窗口 → 看得到真实的可缩放布局），没起来再退回
             // sheet：夹具不能有"有时不出图"这种不确定性。
             if UserDefaults.standard.bool(forKey: "demoSettingsOnLaunch") {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -223,11 +228,11 @@ struct MainSplitView: View {
             NewSSHSessionSheet()
         }
         #if DEBUG
-        // 兜底夹具：与 Settings 场景同一个视图、同样的 480×460，只是换了容器。
+        // 兜底夹具：与 Settings 场景同一个视图、同样的最小尺寸，只是换了容器。
         // 只用于核对文案换行，不代表真窗口的标题栏。
         .sheet(isPresented: $demoSettingsSheet) {
             SettingsView(sidecar: sidecar)
-                .frame(width: 480, height: 460)
+                .frame(minWidth: 780, minHeight: 620)
         }
         #endif
         // ⇧⌘N：菜单在视图树之外，只能靠计数变化把 sheet 拉起来。
@@ -1053,7 +1058,9 @@ struct MainSplitView: View {
     private func loadRules() {
         let descriptor = FetchDescriptor<ApprovalRuleRecord>()
         let records = (try? modelContext.fetch(descriptor)) ?? []
-        conversation.ruleSet = RuleSet(rules: records.map(\.asPolicyRule))
+        // 只喂启用的规则：设置页里「停用」的规则必须立刻不再自动放行，
+        // 而这里每次启动都会重建成同一条判定链（RuleSet 只认启用项）。
+        conversation.ruleSet = RuleSet(rules: records.filter(\.isEnabled).map(\.asPolicyRule))
     }
 
     /// 设置（审批模式 / 沙箱 / 遥测 / 默认模型）从 SwiftData 加载并应用到 sidecar 与审批桥。

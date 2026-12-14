@@ -27,7 +27,7 @@ struct ModelEndpointsSection: View {
     var body: some View {
         Section {
             if store.endpoints.isEmpty {
-                Text("还没有自定义端点。添加后重连一次 agent，会话的模型选择器里就会多出这一组模型。")
+                Text("还没有自定义端点。添加后在底部点「保存并应用」，重新连接一次就能在会话里选到这一组模型。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -51,12 +51,9 @@ struct ModelEndpointsSection: View {
         } header: {
             Text("模型端点（本地部署 / 自定义网关）")
         } footer: {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("支持任意 OpenAI 兼容端点（vLLM / SGLang / 内网网关）。端点改动需重连 agent；已经挂上的模型在会话内可直接切换，不必重启。")
-                Text(ModelEndpointStore.defaultFileURL().path)
-            }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
+            Text("支持任意 OpenAI 兼容端点（vLLM / SGLang / 内网网关）。端点的增删改在点「保存并应用」重新连接后生效；已经可用的模型在会话内可直接切换，不必重启。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
         .sheet(item: $editorTarget) { target in
             EndpointEditorView(endpoint: target.endpoint, isNew: target.isNew) { saved, plainKey in
@@ -81,7 +78,7 @@ struct ModelEndpointsSection: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(endpoint.displayName.isEmpty ? endpoint.id : endpoint.displayName)
-                Text("\(endpoint.normalizedBaseURL) · \(endpoint.models.count) 个模型 · route \(ModelEndpoint.normalizedRouteID(endpoint.id))")
+                Text("\(endpoint.normalizedBaseURL) · \(endpoint.models.count) 个模型 · 标识 \(ModelEndpoint.normalizedRouteID(endpoint.id))")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -118,15 +115,15 @@ struct ModelEndpointsSection: View {
     /// `isUsable` 是 fail-closed 的：只要有一条不满足，patch 里就一个字节都不写。
     /// 这里把同一条判据翻译成用户能看懂的话，避免「看起来配好了但没生效」。
     private func unusableReason(_ endpoint: ModelEndpoint) -> String? {
-        if !endpoint.enabled { return "已停用，不会挂载" }
+        if !endpoint.enabled { return "已停用，不会出现在模型列表里" }
         let url = endpoint.normalizedBaseURL
-        if url.isEmpty { return "未填 Base URL，不会挂载" }
+        if url.isEmpty { return "未填 Base URL，不会出现在模型列表里" }
         guard let parsed = URL(string: url), let scheme = parsed.scheme?.lowercased(),
               scheme == "http" || scheme == "https", parsed.host?.isEmpty == false else {
-            return "Base URL 需要 http:// 或 https:// 开头并带主机名，当前不会挂载"
+            return "Base URL 需要 http:// 或 https:// 开头并带主机名，当前不会出现在模型列表里"
         }
         if endpoint.models.allSatisfy({ $0.id.trimmingCharacters(in: .whitespaces).isEmpty }) {
-            return "模型列表为空，不会挂载"
+            return "模型列表为空，不会出现在模型列表里"
         }
         return nil
     }
@@ -138,7 +135,7 @@ struct ModelEndpointsSection: View {
         // 路由名是 pi-ai 的 provider key，重名会让 patch 里出现两个同名 key（后者覆盖前者），
         // 静默丢掉一个端点。这里直接拒绝并提示，而不是悄悄改名。
         if store.endpoints.contains(where: { $0.id != endpoint.id && $0.id == copy.id }) {
-            message = "路由名 \(copy.id) 已被占用"
+            message = "标识名 \(copy.id) 已被占用"
             return
         }
 
@@ -178,8 +175,8 @@ struct ModelEndpointsSection: View {
             onChange()
             let blocked = store.endpoints.filter { unusableReason($0) != nil }.count
             message = blocked == 0
-                ? "已保存，重连后生效"
-                : "已保存；\(blocked) 个端点未满足挂载条件（见橙色提示）"
+                ? "已写入；点「保存并应用」后生效"
+                : "已写入；\(blocked) 个端点还缺条件（见橙色提示），点「保存并应用」后生效"
         } catch {
             message = "保存失败：\(error.localizedDescription)。请检查填写内容后重试。"
         }
@@ -226,8 +223,8 @@ struct EndpointEditorView: View {
             Form {
                 Section {
                     TextField("显示名", text: $draft.displayName, prompt: Text("本地 Qwen3.8-27B"))
-                    TextField("路由名", text: $draft.id, prompt: Text("local-qwen"))
-                    Text("路由名会出现在模型选择器的分组标题里，只能用小写字母、数字和连字符。")
+                    TextField("标识名", text: $draft.id, prompt: Text("local-qwen"))
+                    Text("标识名会出现在模型列表的分组标题里，只能用小写字母、数字和连字符。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -235,7 +232,7 @@ struct EndpointEditorView: View {
                 Section("连接") {
                     TextField("Base URL", text: $draft.baseURL, prompt: Text("http://localhost:8000/v1"))
                     SecureField("API Key（本地无鉴权可留空）", text: $apiKey,
-                                prompt: Text(draft.apiKeyAccount == nil ? "未设置" : "已保存在 Keychain，留空不修改"))
+                                prompt: Text(draft.apiKeyAccount == nil ? "未设置" : "已保存在系统钥匙串，留空不修改"))
                     TextField("超时（毫秒）", text: $timeoutText)
                     Text("本地推理常几十秒才出首 token；300000 = 5 分钟。")
                         .font(.caption2)
