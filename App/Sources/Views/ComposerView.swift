@@ -5,8 +5,11 @@ struct ComposerView: View {
     @ObservedObject var sidecar: SidecarService
     @ObservedObject var conversation: ConversationModel
     @ObservedObject private var quoteStore = TerminalQuoteStore.shared
+    /// ⌘L / 空会话 CTA 的落点：把键盘焦点交给输入框，鼠标可以完全不碰。
+    @ObservedObject private var appCommands = AppCommandCenter.shared
     @State private var draft: String = ""
     @State private var sending = false
+    @FocusState private var inputFocused: Bool
 
     var body: some View {
         VStack(spacing: 6) {
@@ -47,6 +50,7 @@ struct ComposerView: View {
                     TextEditor(text: $draft)
                         .font(.body)
                         .frame(height: 64)
+                        .focused($inputFocused)
                         .disabled(!canSend)
                 }
                 if conversation.isWorking {
@@ -130,6 +134,12 @@ struct ComposerView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        // ⌘L（View 菜单）/ 空会话 CTA：把焦点交给输入框。
+        // 输入框被禁用时不抢焦点——否则用户看到光标落在灰掉的框里更困惑。
+        .onChange(of: appCommands.focusComposerRequests) { _, _ in
+            guard canSend else { return }
+            inputFocused = true
+        }
     }
 
     private var canSend: Bool {

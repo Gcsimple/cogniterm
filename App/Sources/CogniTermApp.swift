@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import AppKit
 import Persistence
 
 @main
@@ -17,16 +18,27 @@ struct CogniTermApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("CogniTerm") {
+        // **单窗口**（`Window` 而不是 `WindowGroup`）。
+        //
+        // 审批队列与终端执行平面是窗口内的一等状态：`ConversationModel` 每个窗口
+        // 一份，而 `TerminalMCPServer.gate` / `SessionManager` 是进程级单例。
+        // 开第二个窗口就会有两份对话流抢同一份审批单——两边各显示一张卡，
+        // 在 A 窗口批准后 B 窗口那张还挂着、批准它只会撞上已失效的请求。
+        // `Window` 在场景层就只允许一个实例，顺带把 ⌘N 从「新建窗口」腾出来
+        // 交给下面的 `WindowShellCommands`（新建会话）。
+        Window("CogniTerm", id: "main") {
             MainSplitView()
                 .modelContainer(container)
                 .frame(minWidth: 960, minHeight: 600)
         }
         .windowToolbarStyle(.unified)
+        // 单窗口首次出现的尺寸：只影响首次启动（之后由系统恢复窗口状态）。
+        .defaultSize(width: 1240, height: 820)
         // 快捷键走 `.commands` 修饰器（SDK 里没有可构造的顶层 `Commands` 值，
         // 只有 `func commands(@ContentBuilder)` 这个 Scene 修饰器）。
         .commands {
             TerminalCommands()
+            WindowShellCommands()
         }
 
         Settings {
@@ -152,5 +164,69 @@ struct TerminalCommands: Commands {
     /// 需要 shell 真的在跑的动作。焦点 + 运行态两个条件都满足才启用。
     private var enabled: Bool {
         focus.isTerminalFocused && sessions.activeSession.status.isRunning
+    }
+}
+
+/// 窗口外壳的菜单：File / View / Help 三组主入口。
+///
+/// 设计约束是「**主操作可纯键盘完成**」：工具栏上的搜索 / 新会话 / 终端开关 /
+/// 更多都只是可发现入口，真正的动作定义在菜单里，每项带一个 ⌘ 键位。
+/// 菜单在视图树之外，够不到 `MainSplitView` 的 @State，所以一律经
+/// `AppCommandCenter` 下发（与 ⇧⌘N 的「新建 SSH 会话」同一个机制）。
+@MainActor
+struct WindowShellCommands: Commands {
+    @ObservedObject private var appCommands = AppCommandCenter.shared
+    /// 侧栏显隐与 MainSplitView 共享同一个 UserDefaults 键：菜单里改了，
+    /// 窗口里的 NavigationSplitView 要跟着走（反之亦然）。
+    @AppStorage("sidebarVisible") private var sidebarVisible = true
+    /// 没有会话可新建时把菜单项置灰，而不是让用户点了才在对话流里看到失败。
+    @ObservedObject private var sidecar = SidecarService.shared
+
+    private static let docsURL = URL(string: "https://github.com/Gcsimple/cogniterm/blob/main/README.md")!
+    private static let issuesURL = URL(string: "https://github.com/Gcsimple/cogniterm/issues/new/choose")!
+
+    var body: some Commands {
+        // File → 新建会话（⌘N）。
+        //
+        // 用 replacing 而不是追加：`Window` 场景本身没有「新建窗口」，但系统
+        // 仍然占着 ⌘N 这个位置；不替换的话键位会落在一个不存在的动作上。
+        CommandGroup(replacing: .newItem) {
+            Button("新建会话") { appCommands.requestNewSession() }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(!canStartNewSession)
+        }
+
+        // View → 显示/隐藏侧栏（⌃⌘S，macOS 的事实标准键位）。
+        // 同样走 replacing：系统给的侧栏项不认识我们的 @AppStorage 状态，
+        // 两套并存会出现「菜单说隐藏、界面还是开着」。
+        CommandGroup(replacing: .sidebar) {
+            Button(sidebarVisible ? "隐藏侧栏" : "显示侧栏") {
+                sidebarVisible.toggle()
+            }
+            .keyboardShortcut("s", modifiers: [.command, .control])
+
+            Divider()
+
+            Button("搜索会话…") { appCommands.requestSearch() }
+                .keyboardShortcut("f", modifiers: [.command, .option])
+            Button("聚焦输入框") { appCommands.requestFocusComposer() }
+                .keyboardShortcut("l", modifiers: .command)
+        }
+
+        // Help → 文档与反馈。没有 Help Book，替换掉系统的空「CogniTerm 帮助」。
+        CommandGroup(replacing: .help) {
+            Button("CogniTerm 使用文档") {
+                NSWorkspace.shared.open(Self.docsURL)
+            }
+            Button("报告问题或提建议…") {
+                NSWorkspace.shared.open(Self.issuesURL)
+            }
+        }
+    }
+
+    /// 新建会话要求连接真的可用：启动/重连窗口里 `newSession` 没有 client 可发。
+    private var canStartNewSession: Bool {
+        if case .ready = sidecar.status { return true }
+        return false
     }
 }

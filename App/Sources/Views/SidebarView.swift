@@ -31,6 +31,11 @@ struct SidebarView: View {
 
     @State private var recent: [SessionSummary] = []
     @State private var previewTarget: SessionPreview?
+    /// 原生 List 的选择项。只表达「当前高亮的是哪一行」——方向键遍历用它，
+    /// 不再像旧实现那样每行一个 Button（Button 行不参与 ↑↓ 遍历）。
+    @State private var selection: SidebarSelection?
+    /// 菜单/工具栏下发的「搜索会话」（⌥⌘F）——弹层的 @State 在视图树之外够不到。
+    @ObservedObject private var appCommands = AppCommandCenter.shared
     /// 正在解压/归约的会话 id（行上显示小转圈，避免点了没反馈）。
     @State private var previewLoading: String?
     @State private var previewError: String?
@@ -44,13 +49,22 @@ struct SidebarView: View {
     /// 侧栏只露最近 N 条：历史会一直长，侧栏高度不能被它无限撑开。
     private static let recentLimit = 5
 
+    /// List 的可选项：当前会话 / 某条历史会话。
+    ///
+    /// 只是选择语义，不携带动作——点击仍由行上的手势负责打开预览；
+    /// 这样方向键只移动高亮，不会每挪一格就弹一次预览 sheet。
+    enum SidebarSelection: Hashable {
+        case current
+        case recent(String)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             contextHeader
             Divider()
             workspaceBar
             Divider()
-            List {
+            List(selection: $selection) {
                 Section {
                     Button {
                         Task { await sidecar.newSession() }
@@ -66,6 +80,7 @@ struct SidebarView: View {
 
                 Section("当前") {
                     currentSessionRow
+                        .tag(SidebarSelection.current)
                 }
 
                 Section("最近会话") {
@@ -77,11 +92,20 @@ struct SidebarView: View {
             footer
         }
         // 本地索引是读盘，几十毫秒级：不再需要"加载中"状态机，进侧栏就刷。
-        .task { reloadRecent() }
+        .task {
+            reloadRecent()
+            // 侧栏从隐藏状态被 ⌥⌘F 唤起时是**新挂载**的，onChange 不会补发之前
+            // 发生的标记变化——挂载时把待处理的搜索请求接过来。
+            if appCommands.searchRequestPending { openSearchSheet() }
+        }
         // 新建 / 恢复 / 聊完一轮后 sessionID 会变：列表要跟着长出来，
         // 否则用户得重启 app 才能看到刚聊过的那条。
         .onChange(of: sidecar.sessionID) { _, _ in reloadRecent() }
         .onChange(of: sidecar.status) { _, _ in reloadRecent() }
+        // 工具栏搜索 / ⌥⌘F：把「最近会话」全量弹层拉起来（搜索框在那边）。
+        .onChange(of: appCommands.searchRequestPending) { _, pending in
+            if pending { openSearchSheet() }
+        }
         // 弹层里删过东西，关掉时侧栏要跟着更新（弹层自己只管它那份列表）。
         .onChange(of: showHistorySheet) { _, isOpen in
             if !isOpen { reloadRecent() }
@@ -361,29 +385,41 @@ struct SidebarView: View {
         }
 
         if recent.isEmpty {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(emptyHistoryText)
                     .font(.caption)
                 Text("空会话（没说过话的）不显示")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
+                // 空状态给一个真动作：与主区域空会话的 CTA 同一条指令（聚焦输入框）。
+                Button {
+                    appCommands.requestFocusComposer()
+                } label: {
+                    Label("开始对话", systemImage: "square.and.pencil")
+                        .font(.caption2)
+                }
+                .buttonStyle(.link)
+                .help("把焦点放到输入框（⌘L）")
             }
         } else {
             ForEach(recent.prefix(Self.recentLimit)) { summary in
-                Button {
-                    openPreview(summary)
-                } label: {
-                    recentRow(summary)
-                }
-                .buttonStyle(.plain)
-                .contextMenu {
-                    Button("预览") { openPreview(summary) }
-                    // 当前会话不在这里给删除入口：dsh 内存里还挂着它，删了目录只会在
-                    // 下次 resume 时炸掉。要清就先用「新会话」把上下文换掉。
-                    if summary.sessionId != sidecar.sessionID {
-                        Button("移到废纸篓…", role: .destructive) { pendingDelete = summary }
+                recentRow(summary)
+                    .tag(SidebarSelection.recent(summary.sessionId))
+                    .contentShape(Rectangle())
+                    // 点一下 = 选中 + 预览（保持旧行为）；↑↓ 只移动选中高亮。
+                    // 行本身不再是 Button——Button 行在 List 里不参与原生选择遍历。
+                    .onTapGesture {
+                        selection = .recent(summary.sessionId)
+                        openPreview(summary)
                     }
-                }
+                    .contextMenu {
+                        Button("预览") { openPreview(summary) }
+                        // 当前会话不在这里给删除入口：dsh 内存里还挂着它，删了目录只会在
+                        // 下次 resume 时炸掉。要清就先用「新会话」把上下文换掉。
+                        if summary.sessionId != sidecar.sessionID {
+                            Button("移到废纸篓…", role: .destructive) { pendingDelete = summary }
+                        }
+                    }
             }
             Button {
                 showHistorySheet = true
@@ -428,6 +464,14 @@ struct SidebarView: View {
         .padding(.vertical, 1)
     }
 
+    /// ⌥⌘F / 工具栏「搜索」的统一入口：先收起预览，再拉起全量搜索弹层。
+    /// 待处理标记在这里消费，避免每次重新挂载都弹一次。
+    private func openSearchSheet() {
+        appCommands.consumeSearchRequest()
+        previewTarget = nil
+        showHistorySheet = true
+    }
+
     /// 解压 + 归约后弹预览。失败只提示，不影响列表。
     private func openPreview(_ summary: SessionSummary) {
         previewError = nil
@@ -465,6 +509,12 @@ struct SidebarView: View {
     /// 读本地索引。同步、几十毫秒，所以不需要 loading 状态。
     private func reloadRecent() {
         recent = sidecar.recentSessions()
+        // 选中的会话被删 / 被挤出列表后要主动清掉选中态：否则 List 里留着一个
+        // 指向不存在行的 selection，高亮看不见、方向键的起点却是错的。
+        if case .recent(let id)? = selection,
+           !recent.contains(where: { $0.sessionId == id }) {
+            selection = nil
+        }
     }
 
     /// 确认后真正动手：移入废纸篓 + 刷新列表。失败只提示，不弹崩溃。
@@ -848,6 +898,9 @@ struct RecentSessionsSheet: View {
     @State private var onlyCurrentWorkspace = true
     @State private var pendingDelete: SessionSummary?
     @State private var deleteError: String?
+    /// 从工具栏「搜索」进来时直接把光标放进过滤框：⌥⌘F → 输入 → Esc，
+    /// 全程不用碰鼠标。
+    @FocusState private var queryFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -873,6 +926,7 @@ struct RecentSessionsSheet: View {
             HStack(spacing: 10) {
                 TextField("按标题或路径过滤", text: $query)
                     .textFieldStyle(.roundedBorder)
+                    .focused($queryFocused)
                 Toggle("只看当前工作区", isOn: $onlyCurrentWorkspace)
                     .toggleStyle(.checkbox)
                 Toggle("显示空会话", isOn: $showBlank)
@@ -932,7 +986,12 @@ struct RecentSessionsSheet: View {
                 .padding(.vertical, 8)
         }
         .frame(width: 620, height: 520)
-        .task { reload() }
+        .task {
+            reload()
+            // sheet 刚出现时焦点会被系统先抢一次，等一拍再设，免得上屏即丢。
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            queryFocused = true
+        }
         .onChange(of: showBlank) { _, _ in reload() }
         .onChange(of: onlyCurrentWorkspace) { _, _ in reload() }
         .confirmationDialog(

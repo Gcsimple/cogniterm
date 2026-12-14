@@ -8,6 +8,8 @@ struct TrajectoryView: View {
     var onRunCommand: (String) -> Void = { _ in }
     /// 空会话示例任务的出口：点击后发送一条真实 prompt（同样由 MainSplitView 注入）。
     var onExampleTask: (String) -> Void = { _ in }
+    /// 空会话主 CTA 的出口：把键盘焦点交给输入框（⌘L 同一条指令）。
+    var onFocusComposer: () -> Void = {}
     /// 示例任务是否可点：未连接或 agent 正在跑时置灰，避免点了没反应。
     var canSendExample: Bool = true
 
@@ -54,7 +56,7 @@ struct TrajectoryView: View {
         !conversation.rows.contains { $0.kind != .system }
     }
 
-    /// 空会话：三条一键示例，点击即发送真实 prompt。
+    /// 空会话：一个主 CTA（聚焦输入框）+ 三条一键示例（点击即发送真实 prompt）。
     ///
     /// 新生最贵的一步是「不知道能问什么」。示例不是装饰性占位文案——它们走
     /// 与 Composer 相同的发送路径，点下去 agent 就真的开始干活。
@@ -71,6 +73,19 @@ struct TrajectoryView: View {
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
+
+            // 主 CTA：不替你决定问什么，只把焦点送到输入框（与 ⌘L 同一个动作）。
+            // 空会话里最需要的正是「开始打字」；示例卡片是辅助，不是替代。
+            Button {
+                onFocusComposer()
+            } label: {
+                Label("描述你的任务", systemImage: "square.and.pencil")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!canSendExample)
+            .help("把焦点放到输入框（⌘L）")
+            .padding(.top, 2)
             VStack(spacing: 6) {
                 ForEach(Self.examples) { example in
                     Button {

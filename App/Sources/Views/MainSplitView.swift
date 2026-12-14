@@ -50,6 +50,9 @@ struct MainSplitView: View {
     /// 「只想专心聊天」时把默认 220pt 整个还给对话区——旧实现最小 120pt，
     /// 终端永远杵在那儿抢空间。
     @AppStorage("terminalPanelCollapsed") private var terminalPanelCollapsed = false
+    /// 侧栏显隐。与菜单（`WindowShellCommands`）共享同一个键：菜单/⌃⌘S 改的状态
+    /// 和窗口里真实的列可见性必须是同一个来源，否则会出现「菜单说收起、界面还开着」。
+    @AppStorage("sidebarVisible") private var sidebarVisible = true
     /// 拖拽中的起始高度（见 terminalResizeHandle）。
     @State private var heightAtDragStart: Double = 0
     @State private var isDraggingHeight = false
@@ -61,12 +64,17 @@ struct MainSplitView: View {
     @State private var diagnosticsCopied = false
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: sidebarVisibility) {
             sidebar
                 .navigationSplitViewColumnWidth(min: 240, ideal: 280)
         } detail: {
             detail
+                // 标题栏统一在这里出：标题是产品名，副标题回答「在哪个工作区 /
+                // 连上没有 / 什么模型」——这三件事决定用户下一步该做什么。
+                .navigationTitle("CogniTerm")
+                .navigationSubtitle(windowSubtitle)
         }
+        .toolbar { windowToolbar }
         .task {
             sidecar.conversation = conversation
             // 首启：落默认工作区 ~/CogniTerm（不存在则创建）。
@@ -226,10 +234,122 @@ struct MainSplitView: View {
         .onChange(of: appCommands.newSSHSessionRequests) { _, _ in
             showNewSSHSession = true
         }
+        // ⌘N / 工具栏「新建会话」：与侧栏那个按钮同一条路径（同一连接、不重连）。
+        .onChange(of: appCommands.newSessionRequests) { _, _ in
+            Task { await sidecar.newSession() }
+        }
+        // ⌥⌘F / 工具栏「搜索」：搜索弹层挂在侧栏上，侧栏收起时先把列拉回来
+        // （弹层由 SidebarView 自己消费待处理标记并展示）。
+        .onChange(of: appCommands.searchRequestPending) { _, pending in
+            if pending { sidebarVisible = true }
+        }
         .sheet(item: $replay) { item in
             SessionReplayView(state: item.state, title: item.title)
         }
     }
+
+    // MARK: - 标题栏
+
+    /// 统一标题栏工具栏：搜索 / 新会话 / 终端开关 / 更多。
+    ///
+    /// 每个按钮都对应一个菜单键位（⌥⌘F / ⌘N / ⌘J / ⌘L）——工具栏只是**可发现
+    /// 入口**，纯键盘用户不必把焦点移到标题栏就能完成同样的动作。
+    @ToolbarContentBuilder
+    private var windowToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                appCommands.requestSearch()
+            } label: {
+                Label("搜索会话", systemImage: "magnifyingglass")
+            }
+            .help("搜索历史会话（⌥⌘F）")
+
+            Button {
+                appCommands.requestNewSession()
+            } label: {
+                Label("新建会话", systemImage: "plus.bubble")
+            }
+            .help("新建会话（⌘N）：忘掉当前上下文，在同一连接上重开一个会话")
+            .disabled(!canStartNewSession)
+
+            Button {
+                terminalPanelCollapsed.toggle()
+            } label: {
+                Label(terminalPanelCollapsed ? "显示终端" : "隐藏终端",
+                      systemImage: terminalPanelCollapsed
+                          ? "rectangle.expand.vertical" : "rectangle.compress.vertical")
+            }
+            .help(terminalPanelCollapsed ? "展开终端面板（⌘J）" : "折叠终端面板（⌘J）")
+
+            Menu {
+                moreMenu
+            } label: {
+                Label("更多", systemImage: "ellipsis.circle")
+            }
+            .help("诊断、回放、设置与文档")
+        }
+    }
+
+    /// 副标题：工作区名 · 连接状态 · 当前模型。
+    ///
+    /// 回答「我在哪、通不通、谁在干活」——三个决定下一步动作的事实，
+    /// 而不是把会话 UUID 塞进标题栏。
+    private var windowSubtitle: String {
+        var parts: [String] = []
+        parts.append(workspacePath.isEmpty
+                     ? "未设置工作区"
+                     : URL(fileURLWithPath: workspacePath).lastPathComponent)
+        parts.append(shortStatusLabel)
+        if let model = sidecar.modelConfigOption?.currentLabel, !model.isEmpty {
+            parts.append(model)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var shortStatusLabel: String {
+        switch sidecar.status {
+        case .ready: return "已连接"
+        case .starting: return "启动中"
+        case .restarting: return "重连中"
+        case .needsKey: return "未配置模型"
+        case .failed: return "连接失败"
+        case .stopped: return "未连接"
+        }
+    }
+
+    /// 新建会话要求连接可用：菜单与工具栏共用同一个判定（否则菜单亮着、
+    /// 点下去只会在对话流里报「尚未连接」）。
+    private var canStartNewSession: Bool {
+        if case .ready = sidecar.status { return true }
+        return false
+    }
+
+    /// 侧栏显隐的桥：@AppStorage 的 Bool ↔ NavigationSplitView 的枚举。
+    /// 用户拖系统自带的侧栏按钮时会写回这里，菜单读到的状态因此不会过期。
+    private var sidebarVisibility: Binding<NavigationSplitViewVisibility> {
+        Binding(
+            get: { sidebarVisible ? .all : .detailOnly },
+            set: { sidebarVisible = ($0 != .detailOnly) }
+        )
+    }
+
+    /// 「更多」：低频但需要随手可达的入口，不占标题栏位置。
+    @ViewBuilder
+    private var moreMenu: some View {
+        Button("搜索历史会话…") { appCommands.requestSearch() }
+        Button("回放会话轨迹（JSONL）…") { chooseAndReplayJSONL() }
+        Divider()
+        Toggle("显示诊断输出", isOn: $showDiagnostics)
+        Button(diagnosticsCopied ? "已复制诊断" : "复制诊断") { copyDiagnostics() }
+        Button("重新连接 agent") { Task { await sidecar.retryConnection() } }
+        Divider()
+        SettingsLink { Text("设置…") }
+        Button("使用文档") { NSWorkspace.shared.open(Self.docsURL) }
+        Button("报告问题") { NSWorkspace.shared.open(Self.issuesURL) }
+    }
+
+    private static let docsURL = URL(string: "https://github.com/Gcsimple/cogniterm/blob/main/README.md")!
+    private static let issuesURL = URL(string: "https://github.com/Gcsimple/cogniterm/issues/new/choose")!
 
     // MARK: - Sidebar
 
@@ -276,40 +396,12 @@ struct MainSplitView: View {
                 TrajectoryView(conversation: conversation,
                                onRunCommand: runCommandFromMessage,
                                onExampleTask: sendExampleTask,
+                               onFocusComposer: { appCommands.requestFocusComposer() },
                                canSendExample: canSendExample)
-                // 两条审批通道（ACP 工具权限 / MCP 终端命令）共用一条队列：
-                // 顶部显示总数，下面只呈现队首；处理完自动露出下一条。
+                // 审批待决策区是对话流的**兄弟**而不是内容：它不参与
+                // TrajectoryView 内部的滚动，窗口怎么滚都留在可见位置。
                 if conversation.pendingApprovalCount > 0 {
-                    pendingApprovalBanner
-                }
-                if let head = conversation.headApproval {
-                    switch head {
-                    case .terminal(let pending):
-                        TerminalCommandCard(
-                            pending: pending,
-                            onAllow: { conversation.respondTerminalCommand(allow: true) },
-                            onReject: { conversation.respondTerminalCommand(allow: false) }
-                        )
-                    case .permission(let pending):
-                        ApprovalCardView(
-                            pending: pending,
-                            workspaceRoot: conversation.workspaceRoot,
-                            onRespond: { conversation.respond($0) },
-                            onRemember: rememberRule,
-                            // 「在终端运行」：respond reject（dsh 不执行）+ 命令注入
-                            // 我们的 PTY + 输出捕获回喂。见 respondRunInTerminal。
-                            onRunInTerminal: { command in
-                                conversation.respondRunInTerminal()
-                                pendingTerminalCommand = command
-                                // 与 MCP 的 run_in_terminal 同一条路径：注入**活跃会话**
-                                // （本地或 SSH 一致）。写死本地单例的话，用户在 SSH
-                                // 会话里点「在终端运行」，命令会跑到看不见的本地终端里。
-                                sessions.runCommandCaptured(command) { output in
-                                    feedTerminalOutputBackToAgent(command: command, output: output)
-                                }
-                            }
-                        )
-                    }
+                    approvalDock
                 }
                 Divider()
                 ComposerView(sidecar: sidecar, conversation: conversation)
@@ -501,10 +593,58 @@ struct MainSplitView: View {
         Task { await sidecar.sendPrompt(prompt) }
     }
 
+    /// 审批待决策区：**固定在窗口可见位置**，不跟随对话流滚动。
+    ///
+    /// 结构上它已经是 TrajectoryView（内部自带 ScrollView）的兄弟节点；这里再补
+    /// 三条把「固定」坐实：
+    ///   1. `layoutPriority(1)`：窗口变矮时先压对话流，审批卡不跟着被挤走；
+    ///   2. 队列展开列表限高 + 内部滚动：排了 8 条也顶不掉队首卡片；
+    ///   3. 自己的背景与分隔线：读起来是「等你决定的坞」，而不是对话里的一行。
+    @ViewBuilder
+    private var approvalDock: some View {
+        VStack(spacing: 0) {
+            Divider()
+            pendingApprovalBanner
+            if let head = conversation.headApproval {
+                switch head {
+                case .terminal(let pending):
+                    TerminalCommandCard(
+                        pending: pending,
+                        onAllow: { conversation.respondTerminalCommand(allow: true) },
+                        onReject: { conversation.respondTerminalCommand(allow: false) }
+                    )
+                case .permission(let pending):
+                    ApprovalCardView(
+                        pending: pending,
+                        workspaceRoot: conversation.workspaceRoot,
+                        onRespond: { conversation.respond($0) },
+                        onRemember: rememberRule,
+                        // 「在终端运行」：respond reject（dsh 不执行）+ 命令注入
+                        // 我们的 PTY + 输出捕获回喂。见 respondRunInTerminal。
+                        onRunInTerminal: { command in
+                            conversation.respondRunInTerminal()
+                            pendingTerminalCommand = command
+                            // 与 MCP 的 run_in_terminal 同一条路径：注入**活跃会话**
+                            // （本地或 SSH 一致）。写死本地单例的话，用户在 SSH
+                            // 会话里点「在终端运行」，命令会跑到看不见的本地终端里。
+                            sessions.runCommandCaptured(command) { output in
+                                feedTerminalOutputBackToAgent(command: command, output: output)
+                            }
+                        }
+                    )
+                }
+            }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .layoutPriority(1)
+    }
+
     /// 统一待审批队列的计数条。
     ///
     /// 两条通道合并后，用户需要一眼看到"还有几件事在等我"，而不是逐个猜。
     /// 点总数可展开完整队列：后排队审批也要可见（它们还没开始计时）。
+    /// 文案与下方卡片严格同源（都取 `headApproval`）：只有一条时明说
+    /// 「下方卡片等你决定」，多条时给出剩余条数，避免"数字和卡片对不上"。
     private var pendingApprovalBanner: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
@@ -518,12 +658,14 @@ struct MainSplitView: View {
                     Text("待审批 \(conversation.pendingApprovalCount) 条")
                         .font(.caption.weight(.semibold))
                     if let head = conversation.headApproval {
-                        Text("· 当前：\(head.kindTitle)")
+                        Text(conversation.pendingApprovalCount == 1
+                             ? "· 下方 \(head.kindTitle)卡片等你决定"
+                             : "· 当前：\(head.kindTitle)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     if conversation.pendingApprovalCountBehindHead > 0 {
-                        Text("· 处理完这条后继续")
+                        Text("· 其余 \(conversation.pendingApprovalCountBehindHead) 条处理完这条后继续")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -536,16 +678,20 @@ struct MainSplitView: View {
             .buttonStyle(.plain)
 
             if showPendingApprovalList {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(conversation.pendingApprovals) { approval in
-                        pendingApprovalRow(approval)
+                // 限高 + 内部滚动：队列再长也不能把下方的决策卡片顶出窗口。
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(conversation.pendingApprovals) { approval in
+                            pendingApprovalRow(approval)
+                        }
+                        Text("排队中的卡不开始计时；成为队首且 App 在前台后才计时，切后台会暂停。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 12)
+                            .padding(.top, 2)
                     }
-                    Text("排队中的卡不开始计时；成为队首且 App 在前台后才计时，切后台会暂停。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 12)
-                        .padding(.top, 2)
                 }
+                .frame(maxHeight: 140)
             }
         }
         .padding(.horizontal, 12)
