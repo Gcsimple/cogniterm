@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Combine
 import UniformTypeIdentifiers
 import SwiftData
 import AcpClient
@@ -28,6 +29,8 @@ struct MainSplitView: View {
     @ObservedObject private var terminalMCP = TerminalMCPServer.shared
 
     @Environment(\.modelContext) private var modelContext
+    /// App 前后台：审批卡计时只在 active 时走（后台暂停，回来继续）。
+    @Environment(\.scenePhase) private var scenePhase
     /// 工作区路径。**持久化**（旧实现是 @State：用户选的工作区每次重启都丢，
     /// 静默重置回 $HOME，而 agent 的 glob 扫整个 home 必炸——TCC EPERM +
     /// 30s 超时，2026-10-17 用 5 个失败会话实证）。空串 = 首启，.task 里落默认值。
@@ -52,6 +55,8 @@ struct MainSplitView: View {
     @State private var isDraggingHeight = false
     /// 最近一次「在终端运行」的命令——浮层「立即回喂」时要知道回喂哪条。
     @State private var pendingTerminalCommand: String?
+    /// 待审批队列是否展开（顶部总数可点开，保证新到的卡都能被看到）。
+    @State private var showPendingApprovalList = false
 
     var body: some View {
         NavigationSplitView {
@@ -196,6 +201,19 @@ struct MainSplitView: View {
             if let newValue, newValue != conversation.workspaceRoot {
                 conversation.workspaceRoot = newValue
             }
+        }
+        // 审批计时跟随 App 前后台：切走时停表，回来从剩余窗口继续。
+        // 不这样做的话，用户在后排卡还没展示时切走，卡会被静默作废。
+        // scenePhase 之外再挂 NSApplication 前后台通知：窗口场景的 phase
+        // 不一定覆盖"整个 App 失焦"，两条路径都收敛到同一个幂等入口。
+        .onChange(of: scenePhase) { _, phase in
+            conversation.setApplicationActive(phase == .active)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            conversation.setApplicationActive(true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
+            conversation.setApplicationActive(false)
         }
         .sheet(isPresented: $sidecar.needsOnboarding) {
             OnboardingView(sidecar: sidecar)
@@ -343,27 +361,82 @@ struct MainSplitView: View {
     /// 统一待审批队列的计数条。
     ///
     /// 两条通道合并后，用户需要一眼看到"还有几件事在等我"，而不是逐个猜。
-    /// 队首卡片由调用处渲染，这里只负责总数与类型提示。
+    /// 点总数可展开完整队列：后排队审批也要可见（它们还没开始计时）。
     private var pendingApprovalBanner: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "tray.full.fill")
-                .foregroundStyle(.orange)
-            Text("待审批 \(conversation.pendingApprovalCount) 条")
-                .font(.caption.weight(.semibold))
-            if let head = conversation.headApproval {
-                Text("· 当前：\(head.kindTitle)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    showPendingApprovalList.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "tray.full.fill")
+                        .foregroundStyle(.orange)
+                    Text("待审批 \(conversation.pendingApprovalCount) 条")
+                        .font(.caption.weight(.semibold))
+                    if let head = conversation.headApproval {
+                        Text("· 当前：\(head.kindTitle)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if conversation.pendingApprovalCountBehindHead > 0 {
+                        Text("· 处理完这条后继续")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Image(systemName: showPendingApprovalList ? "chevron.up" : "chevron.down")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
             }
-            if conversation.pendingApprovalCountBehindHead > 0 {
-                Text("· 处理完这条后继续")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            .buttonStyle(.plain)
+
+            if showPendingApprovalList {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(conversation.pendingApprovals) { approval in
+                        pendingApprovalRow(approval)
+                    }
+                    Text("排队中的卡不开始计时；成为队首且 App 在前台后才计时，切后台会暂停。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 2)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+    }
+
+    /// 队列里的一行（只读展示：真正处理仍走队首卡片，避免误点后排）。
+    @ViewBuilder
+    private func pendingApprovalRow(_ approval: ConversationModel.PendingApproval) -> some View {
+        let isHead = conversation.headApproval?.id == approval.id
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: isHead ? "hourglass" : "clock")
+                .font(.caption2)
+                .foregroundStyle(isHead ? .orange : .secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(isHead ? "\(approval.kindTitle) · 当前审批" : "\(approval.kindTitle) · 排队中")
+                    .font(.caption.weight(isHead ? .semibold : .regular))
+                switch approval {
+                case .permission(let pending):
+                    Text(pending.commandText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                case .terminal(let pending):
+                    Text("\(pending.execution.summary) · \(pending.command)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
             Spacer()
         }
         .padding(.horizontal, 12)
-        .padding(.top, 4)
+        .padding(.vertical, 2)
     }
 
     /// 面板最终高度。

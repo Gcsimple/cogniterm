@@ -153,15 +153,39 @@ final class TerminalMCPServerTests: XCTestCase {
         XCTAssertEqual(executor.commands, ["echo hi"])
     }
 
-    /// 审批超时 → 取消门 + isError 结果（fail-closed）。
-    func testGateTimeoutCancelsAndFails() async throws {
+    /// 审批窗口由审批门按"卡片展示"计时：server 只负责把窗口传下去，
+    /// 自己不再从入队时刻抢跑（否则后排队审批会在没展示时被静默作废）。
+    func testGateOwnsDisplayTimeout() async throws {
         try await startServer()
-        // gate 不自动应答（autoDecision = nil）。
+        gate.autoDecision = .expire
         let response = try await post(toolsCall(id: 13, arguments: ["command": "sleep 999"]))
         let result = try XCTUnwrap(response["result"] as? [String: Any])
         XCTAssertEqual(result["isError"] as? Bool, true)
-        XCTAssertEqual(gate.cancelCount, 1, "超时必须取消挂起的审批")
+        let text = (try XCTUnwrap(result["content"] as? [[String: Any]]).first?["text"] as? String) ?? ""
+        XCTAssertTrue(text.contains("时限"), "超时语义要对模型说清楚：\(text)")
+        XCTAssertEqual(gate.pendingTimeout, server.gateTimeout,
+                       "server 必须把展示窗口交给审批门")
         XCTAssertTrue(executor.commands.isEmpty, "没审批过就不能执行")
+    }
+
+    /// server 不得再按入队时间自行作废审批：等待超过 gateTimeout 也没关系，
+    /// 只要审批门还没给结论，就继续等（排队/后台时间不该消耗审批窗口）。
+    func testServerDoesNotExpireApprovalOnItsOwn() async throws {
+        // 给足 dsh 响应窗，让"等待超过 gateTimeout"不会撞上执行阶段的 deadline。
+        server.softDeadline = 5
+        try await startServer()
+        let request = Task { try await post(toolsCall(id: 16, arguments: ["command": "ls"])) }
+        try await waitUntil { self.gate.pendingExecution != nil }
+
+        // 超过 gateTimeout（1s）：旧实现此刻已经拒绝并取消审批门。
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        XCTAssertNotNil(gate.pendingExecution, "server 不能替用户放弃还在等待展示/处理的审批")
+
+        gate.decide(true)
+        let response = try await request.value
+        let result = try XCTUnwrap(response["result"] as? [String: Any])
+        XCTAssertEqual(result["isError"] as? Bool, false)
+        XCTAssertEqual(executor.commands, ["ls"])
     }
 
     /// 审批后目标漂移（用户切了标签 / 改了远程目录）：不允许"就近"注入到
@@ -325,15 +349,15 @@ final class TerminalMCPServerTests: XCTestCase {
 // MARK: - Fakes
 
 /// 不自动决断的门（autoDecision = nil 时挂起等 decide()），
-/// 或按 autoDecision 立即答复。记录取消次数。
+/// 或按 autoDecision 立即答复。记录 server 传下来的展示窗口。
 @MainActor
 private final class FakeTerminalGate: TerminalCommandGate {
-    enum AutoDecision { case allow, reject }
+    enum AutoDecision { case allow, reject, expire }
     var autoDecision: AutoDecision?
     private(set) var pendingCommand: String?
     private(set) var pendingTarget: String?
     private(set) var pendingExecution: CommandExecutionTarget?
-    private(set) var cancelCount = 0
+    private(set) var pendingTimeout: TimeInterval?
     private var completion: ((TerminalCommandDecision) -> Void)?
 
     func requestTerminalCommand(_ command: String,
@@ -358,10 +382,23 @@ private final class FakeTerminalGate: TerminalCommandGate {
         self.completion = completion
         if let autoDecision {
             clearPending()
-            completion(autoDecision == .allow
-                       ? .allow(TerminalCommandApproval(command: command, target: execution))
-                       : .reject)
+            switch autoDecision {
+            case .allow:
+                completion(.allow(TerminalCommandApproval(command: command, target: execution)))
+            case .reject:
+                completion(.reject)
+            case .expire:
+                completion(.expired)
+            }
         }
+    }
+
+    func requestTerminalCommand(_ command: String,
+                                execution: CommandExecutionTarget,
+                                timeout: TimeInterval,
+                                completion: @escaping (TerminalCommandDecision) -> Void) {
+        pendingTimeout = timeout
+        requestTerminalCommand(command, execution: execution, completion: completion)
     }
 
     /// 挂起后手动答复（模拟用户点了允许/拒绝）。
@@ -371,14 +408,6 @@ private final class FakeTerminalGate: TerminalCommandGate {
         completion(allow
                    ? .allow(TerminalCommandApproval(command: command, target: execution))
                    : .reject)
-    }
-
-    func cancelTerminalCommandRequest() {
-        cancelCount += 1
-        completion = nil
-        pendingCommand = nil
-        pendingTarget = nil
-        pendingExecution = nil
     }
 
     private func clearPending() {

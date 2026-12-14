@@ -350,6 +350,90 @@ final class ConversationModelTests: XCTestCase {
         XCTAssertTrue(model.rows.contains { $0.kind == .system && $0.text.contains("已拒绝：命令未执行") })
     }
 
+    // MARK: - 审批队列计时（2026-12-14：不丢卡）
+
+    /// 排在 ACP 审批后面的终端命令：没被展示就不开始计时，更不会超时作废。
+    func testQueuedTerminalApprovalDoesNotTimeOutWhileHidden() async throws {
+        let model = ConversationModel()
+        model.policyMode = .strict
+        model.terminalApprovalTimeout = 0.4
+
+        let broker = PermissionBroker(answerer: model.makeAnswerer())
+        let answerTask = Task { @MainActor in
+            try? await broker.handleServerRequest(
+                method: AcpMethod.requestPermission,
+                params: try JSONEncoder.acp.encode(permissionParams(toolCallId: "tc-head"))
+            )
+        }
+        try await waitUntil { model.pendingPermission != nil }
+
+        var decision: TerminalCommandDecision?
+        model.requestTerminalCommand("ls -la", target: "本地") { decision = $0 }
+        let queued = try XCTUnwrap(model.pendingTerminalCommand)
+        XCTAssertFalse(queued.isTimingApproval, "未展示的卡不能启动超时计时")
+
+        // 远超窗口：隐藏卡不应消耗任何时间。
+        try await Task.sleep(nanoseconds: 800_000_000)
+        XCTAssertNil(decision, "排队等待展示期间不能超时")
+        XCTAssertNotNil(model.pendingTerminalCommand)
+        XCTAssertFalse(model.rows.contains { $0.text.contains("审批超时") })
+
+        // 队首 ACP 处理掉 → 终端卡真正展示，这时才开始计时。
+        model.respond(.reject())
+        _ = await answerTask.value
+        XCTAssertEqual(model.headApproval?.id, queued.id)
+        try await waitUntil { queued.isTimingApproval }
+        try await waitUntil { decision == .expired }
+        XCTAssertNil(model.pendingTerminalCommand)
+        XCTAssertTrue(model.rows.contains { $0.kind == .system && $0.text.contains("审批超时") })
+    }
+
+    /// 切后台暂停计时，回到前台继续用剩余窗口——卡不会在用户看不见时消失。
+    func testApprovalTimerPausesInBackgroundAndResumes() async throws {
+        let model = ConversationModel()
+        model.terminalApprovalTimeout = 0.4
+        var decision: TerminalCommandDecision?
+        model.requestTerminalCommand("npm run build", target: "本地") { decision = $0 }
+        XCTAssertTrue(try XCTUnwrap(model.pendingTerminalCommand).isTimingApproval)
+
+        model.setApplicationActive(false)
+        try await Task.sleep(nanoseconds: 800_000_000)
+        XCTAssertNotNil(model.pendingTerminalCommand, "后台期间卡必须还在")
+        XCTAssertNil(decision, "后台不消耗审批窗口")
+        XCTAssertFalse(try XCTUnwrap(model.pendingTerminalCommand).isTimingApproval)
+
+        model.setApplicationActive(true)
+        XCTAssertTrue(try XCTUnwrap(model.pendingTerminalCommand).isTimingApproval,
+                      "回到前台后从剩余时间继续计时")
+        try await waitUntil { decision == .expired }
+        XCTAssertNil(model.pendingTerminalCommand)
+    }
+
+    /// 第二条终端命令必须等第一条离队、自己成为队首后才开始计时。
+    func testSecondTerminalApprovalTimerStartsOnlyWhenItBecomesHead() async throws {
+        let model = ConversationModel()
+        model.terminalApprovalTimeout = 0.4
+        var first: TerminalCommandDecision?
+        var second: TerminalCommandDecision?
+        model.requestTerminalCommand("first", target: "本地") { first = $0 }
+        model.requestTerminalCommand("second", target: "本地") { second = $0 }
+
+        guard let tail = model.pendingApprovals.last,
+              case .terminal(let secondPending) = tail else {
+            return XCTFail("第二条终端审批应在队列尾部")
+        }
+        XCTAssertTrue(try XCTUnwrap(model.pendingTerminalCommand).isTimingApproval)
+        XCTAssertFalse(secondPending.isTimingApproval, "排队中的第二条不能开始计时")
+
+        try await waitUntil { first == .expired }
+        XCTAssertNil(second, "第一条超时前，第二条不能被动超时")
+        XCTAssertEqual(model.pendingTerminalCommand?.id, secondPending.id)
+        XCTAssertTrue(secondPending.isTimingApproval, "成为队首后才开始计时")
+
+        try await waitUntil { second == .expired }
+        XCTAssertNil(model.pendingTerminalCommand)
+    }
+
     // MARK: - helpers
 
     private func permissionParams(toolCallId: String?) -> PermissionRequestParams {

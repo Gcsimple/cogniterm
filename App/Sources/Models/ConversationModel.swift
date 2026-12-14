@@ -133,6 +133,23 @@ final class ConversationModel: ObservableObject {
     /// 队首之后是否还有别的待审批（界面提示"处理完这条后继续"）。
     var pendingApprovalCountBehindHead: Int { max(0, pendingApprovals.count - 1) }
 
+    /// 终端审批卡的展示窗口（秒）。只有卡片成为队首、且 App 在前台时才计时。
+    ///
+    /// 旧实现把窗口放在 MCP server 的 `awaitGate` 里、从请求入队就开始跑：
+    /// 排在 ACP 审批卡后面的终端命令，用户还没看到就被 50s 静默作废。
+    /// 现在计时权归队列：未展示不启动，切后台暂停，回来用剩余时间继续。
+    var terminalApprovalTimeout: TimeInterval = 50
+    /// App 是否在前台（由 scenePhase 驱动）。后台暂停审批计时，不静默作废。
+    private(set) var isApplicationActive = true
+    /// 当前正在展示计时的终端审批 id。
+    private var displayedTerminalID: UUID?
+    private var approvalTimeoutTask: Task<Void, Never>?
+
+    var headTerminalPending: PendingTerminalCommand? {
+        guard let head = headApproval, case .terminal(let pending) = head else { return nil }
+        return pending
+    }
+
     /// 兼容读法：当前挂起的 ACP 审批（队列里第一条该类型）。
     var pendingPermission: PendingPermission? {
         for approval in pendingApprovals {
@@ -165,6 +182,7 @@ final class ConversationModel: ObservableObject {
         pendingApprovals.append(.permission(pending))
         appendSystem(pending.associationNotice.map { "agent 请求工具审批，\($0)，等待人工确认…" }
                      ?? "agent 请求工具审批（\(pending.toolName)），等待审批…")
+        refreshApprovalTimers()
     }
 
     func respond(_ response: PermissionResponse) {
@@ -181,6 +199,8 @@ final class ConversationModel: ObservableObject {
         } else {
             rows.append(TranscriptRow(kind: .system, text: "审批已取消（fail-closed：不放行）"))
         }
+        // 队首换人：下一条若是终端命令，这时才开始展示计时。
+        refreshApprovalTimers()
     }
 
     /// 审批卡出口「在终端运行」：对 ACP 回 **reject**（dsh 不执行），
@@ -195,6 +215,7 @@ final class ConversationModel: ObservableObject {
         pending.continuation.resume(returning: pending.params.responseRejecting())
         rows.append(TranscriptRow(kind: .system,
                                   text: "已拒绝 agent 直接执行，命令改在终端运行"))
+        refreshApprovalTimers()
     }
 
     // MARK: 终端命令审批门（MCP run_in_terminal）
@@ -218,6 +239,13 @@ final class ConversationModel: ObservableObject {
         /// 风险判定结果（PolicyEngine）。在入队时算一次并存住：卡片、规则、
         /// 日志读的是同一份结论，不会因为界面刷新时状态不同而漂移。
         let risk: RiskAssessment
+        /// 卡片**真正展示**后允许用户思考的窗口（秒）。排队等待展示、
+        /// App 切到后台的时间都不计入——否则后排队审批会在用户没看到时被作废。
+        let approvalTimeout: TimeInterval
+        /// 展示计时暂停后剩下的窗口；未展示过时等于完整窗口。
+        private(set) var remainingApprovalTime: TimeInterval
+        /// 正在展示计时时的截止时刻；nil = 未展示 / 已暂停。
+        private(set) var displayDeadline: Date?
         /// 服务端（TerminalMCPServer）传入的应答闭包；它在 withCheckedContinuation
         /// 里 resume，所以这里只存闭包，不持有 continuation。
         fileprivate let completion: (TerminalCommandDecision) -> Void
@@ -226,12 +254,31 @@ final class ConversationModel: ObservableObject {
              execution: CommandExecutionTarget,
              localWorkspaceRoot: String?,
              risk: RiskAssessment,
+             approvalTimeout: TimeInterval,
              completion: @escaping (TerminalCommandDecision) -> Void) {
             self.command = command
             self.execution = execution
             self.localWorkspaceRoot = localWorkspaceRoot
             self.risk = risk
+            self.approvalTimeout = approvalTimeout
+            self.remainingApprovalTime = approvalTimeout
+            self.displayDeadline = nil
             self.completion = completion
+        }
+
+        /// 是否正在按展示时间倒计时（测试断言 / UI 提示用）。
+        var isTimingApproval: Bool { displayDeadline != nil }
+
+        /// 卡片开始展示：从剩余窗口起算。
+        func beginDisplayTimer(now: Date = Date()) {
+            displayDeadline = now.addingTimeInterval(remainingApprovalTime)
+        }
+
+        /// 卡片被收起（切后台 / 队列换头）：停表并保留剩余时间。
+        func pauseDisplayTimer(now: Date = Date()) {
+            guard let deadline = displayDeadline else { return }
+            remainingApprovalTime = max(0, deadline.timeIntervalSince(now))
+            displayDeadline = nil
         }
 
         /// 审批通过时冻结的执行记录（会话 id + 展示名 + 目录 + 命令摘要）。
@@ -242,9 +289,32 @@ final class ConversationModel: ObservableObject {
 
     /// TerminalCommandGate 实现：closed 全拒；rules 命中规则自动放行；
     /// 其余（strict 或 rules 未命中）弹审批卡等人。
+    ///
+    /// `timeout` 是**卡片展示后**的审批窗口，由调用方（MCP server）传入；
+    /// 入队本身不启动计时，排队等展示的时间不计入。
+    func requestTerminalCommand(_ command: String,
+                                execution: CommandExecutionTarget,
+                                timeout: TimeInterval,
+                                completion: @escaping (TerminalCommandDecision) -> Void) {
+        enqueueTerminalCommand(command,
+                               execution: execution,
+                               timeout: timeout,
+                               completion: completion)
+    }
+
     func requestTerminalCommand(_ command: String,
                                 execution: CommandExecutionTarget,
                                 completion: @escaping (TerminalCommandDecision) -> Void) {
+        enqueueTerminalCommand(command,
+                               execution: execution,
+                               timeout: terminalApprovalTimeout,
+                               completion: completion)
+    }
+
+    private func enqueueTerminalCommand(_ command: String,
+                                        execution: CommandExecutionTarget,
+                                        timeout: TimeInterval,
+                                        completion: @escaping (TerminalCommandDecision) -> Void) {
         let invocation = riskInvocation(for: command, execution: execution)
         switch policyMode {
         case .closed:
@@ -271,8 +341,10 @@ final class ConversationModel: ObservableObject {
             execution: execution,
             localWorkspaceRoot: workspaceRoot,
             risk: RiskEvaluator.assess(invocation),
+            approvalTimeout: timeout,
             completion: completion
         )))
+        refreshApprovalTimers()
     }
 
     /// 风险判定/规则匹配共用的调用描述。
@@ -304,26 +376,96 @@ final class ConversationModel: ObservableObject {
         )
     }
 
-    /// 服务端超时放弃：fail-closed 了结（用户迟到点"允许"时 pending 已清，no-op）。
-    func cancelTerminalCommandRequest() {
-        guard let pending = removeFirstTerminalPending() else { return }
-        pending.completion(.reject)
-        appendSystem("终端命令审批超时，已作废（fail-closed：未执行）")
-    }
-
     /// 审批卡出口。
     ///
     /// 「允许」返回的不是一个裸信号，而是带着 `execution`（sessionID / label /
     /// directory）与命令摘要的不可变记录。之后用户怎么切标签，注入都只认这份记录。
     func respondTerminalCommand(allow: Bool) {
         guard let pending = removeFirstTerminalPending() else { return }
+        clearApprovalTimerIfDisplayed(pending.id)
         if allow {
             pending.completion(.allow(pending.approval))
-            appendSystem("已允许：命令将在 \(pending.execution.summary) 执行（目标已绑定）")
+            // 这里只记录"用户已批准并提交"，真正是否执行由 server 的目标校验 /
+            // 时限决定；失败会经 onNotice 再落一条明确记录。
+            appendSystem("已允许：命令已按绑定目标 \(pending.execution.summary) 提交（目标已绑定）")
         } else {
             pending.completion(.reject)
             appendSystem("已拒绝：命令未执行")
         }
+        refreshApprovalTimers()
+    }
+
+    // MARK: 审批展示计时
+
+    /// App 前后台切换（scenePhase 驱动）。后台暂停，不在用户看不见时作废卡片。
+    func setApplicationActive(_ active: Bool) {
+        guard isApplicationActive != active else { return }
+        isApplicationActive = active
+        refreshApprovalTimers()
+    }
+
+    /// 重新对齐"哪张卡正在展示、该不该计时"。
+    ///
+    /// 规则只有三条：
+    /// 1. 只有队首的终端卡算"正在展示"；
+    /// 2. App 在后台时一律停表；
+    /// 3. 停表保留剩余窗口，恢复展示时从剩余时间继续。
+    private func refreshApprovalTimers() {
+        if let id = displayedTerminalID {
+            if let displayed = pendingTerminal(withID: id) {
+                if !isApplicationActive || headTerminalPending?.id != id {
+                    approvalTimeoutTask?.cancel()
+                    approvalTimeoutTask = nil
+                    displayed.pauseDisplayTimer()
+                    displayedTerminalID = nil
+                }
+            } else {
+                approvalTimeoutTask?.cancel()
+                approvalTimeoutTask = nil
+                displayedTerminalID = nil
+            }
+        }
+
+        guard displayedTerminalID == nil,
+              isApplicationActive,
+              let head = headTerminalPending else { return }
+        head.beginDisplayTimer()
+        displayedTerminalID = head.id
+        approvalTimeoutTask?.cancel()
+        approvalTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, head.remainingApprovalTime)))
+            guard !Task.isCancelled else { return }
+            self?.expireDisplayedApproval(head)
+        }
+    }
+
+    /// 展示窗口用尽：从队列移除并 fail-closed 地了结，同时在对话流留痕。
+    private func expireDisplayedApproval(_ pending: PendingTerminalCommand) {
+        guard displayedTerminalID == pending.id,
+              isApplicationActive,
+              headTerminalPending?.id == pending.id else { return }
+        approvalTimeoutTask = nil
+        displayedTerminalID = nil
+        guard let index = pendingApprovals.firstIndex(where: { $0.id == pending.id }) else { return }
+        pendingApprovals.remove(at: index)
+        pending.completion(.expired)
+        appendSystem("终端命令审批超时：审批卡展示计时已用尽（未处理），已作废（fail-closed：未执行）")
+        refreshApprovalTimers()
+    }
+
+    /// 卡片被用户处理 / 被会话重置：停表并清掉展示标记。
+    private func clearApprovalTimerIfDisplayed(_ id: UUID) {
+        guard displayedTerminalID == id else { return }
+        approvalTimeoutTask?.cancel()
+        approvalTimeoutTask = nil
+        displayedTerminalID = nil
+    }
+
+    private func pendingTerminal(withID id: UUID) -> PendingTerminalCommand? {
+        for approval in pendingApprovals {
+            if case .terminal(let pending) = approval, pending.id == id { return pending }
+        }
+        return nil
     }
 
     private func firstPermissionIndex() -> Int? {
@@ -451,6 +593,9 @@ final class ConversationModel: ObservableObject {
         // 统一队列里挂着的审批全部跟着旧会话作废（fail-closed：一条都不执行）。
         // ACP 侧的 continuation 也必须应答，否则 PermissionBroker 的串行链
         // 会永远停在这条请求上，新会话的审批再也进不来。
+        approvalTimeoutTask?.cancel()
+        approvalTimeoutTask = nil
+        displayedTerminalID = nil
         let discarded = pendingApprovals
         pendingApprovals.removeAll()
         for approval in discarded {

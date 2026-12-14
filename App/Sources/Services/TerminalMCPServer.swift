@@ -117,18 +117,15 @@ struct CommandExecutionTarget: Equatable, Sendable {
     }
 }
 
-/// 终端命令审批门。实现方负责 UI / 规则 / 超时取消；fail-closed。
+/// 终端命令审批门。实现方负责 UI / 规则 / 展示计时；fail-closed。
 @MainActor
 protocol TerminalCommandGate: AnyObject {
-    /// 请求授权。completion 必达（allow / reject）；超时时服务端会调
-    /// cancelTerminalCommandRequest()，实现方此时应 fail-closed 地了结请求。
+    /// 请求授权。completion 必达（allow / reject / expired）。
     /// - Parameter target: 命令将要注入的会话（「本地」/「user@host」）。多会话后
     ///   审批卡必须标注目标，否则用户无法分辨命令跑在本地还是远程。
     func requestTerminalCommand(_ command: String,
                                 target: String?,
                                 completion: @escaping (TerminalCommandDecision) -> Void)
-    /// 服务端放弃等待（超时）。实现方应清掉挂起的审批并以拒绝语义了结。
-    func cancelTerminalCommandRequest()
 
     /// 带完整执行上下文的审批请求（当前 server 走这条）。
     ///
@@ -136,6 +133,13 @@ protocol TerminalCommandGate: AnyObject {
     /// 强加一个它们用不到的参数——默认实现直接丢掉上下文转调旧方法。
     func requestTerminalCommand(_ command: String,
                                 execution: CommandExecutionTarget,
+                                completion: @escaping (TerminalCommandDecision) -> Void)
+
+    /// 带**展示后审批窗口**的请求（server 走这条）。`timeout` 从卡片真正
+    /// 展示给用户时才开始计时，排队 / 后台时间不计入。
+    func requestTerminalCommand(_ command: String,
+                                execution: CommandExecutionTarget,
+                                timeout: TimeInterval,
                                 completion: @escaping (TerminalCommandDecision) -> Void)
 }
 
@@ -145,6 +149,16 @@ extension TerminalCommandGate {
                                 completion: @escaping (TerminalCommandDecision) -> Void) {
         requestTerminalCommand(command, target: execution.label, completion: completion)
     }
+
+    /// 带**展示后审批窗口**的请求。server 不再自己按入队时间抢跑：窗口交给
+    /// 审批门，只有卡片真正展示给用户后才开始计时，排队/后台时间不计入。
+    /// 旧 fake 没有这个能力时退回上面的实现（忽略窗口参数）。
+    func requestTerminalCommand(_ command: String,
+                                execution: CommandExecutionTarget,
+                                timeout: TimeInterval,
+                                completion: @escaping (TerminalCommandDecision) -> Void) {
+        requestTerminalCommand(command, execution: execution, completion: completion)
+    }
 }
 
 enum TerminalCommandDecision: Equatable {
@@ -152,6 +166,8 @@ enum TerminalCommandDecision: Equatable {
     /// 命令摘要三样一起返回，服务端只能按它注入，不能再去取"当前活跃会话"。
     case allow(TerminalCommandApproval)
     case reject
+    /// 审批卡展示窗口用尽（App 侧计时；排队与后台时间不计入）。
+    case expired
 }
 
 /// 一次已批准的终端命令。
@@ -333,8 +349,10 @@ private enum JSONRPCErrorCode: Int {
 ///
 /// **时限**（硬约束来自 dsh-mcp-client：toolCallTimeoutMs 默认 60s）：
 /// 每条 tools/call 从入队起 55s 内必须给出响应，否则 dsh 放弃等待、
-/// 模型只会看到超时错误。因此：排队/审批超时 → 错误结果；审批已过、命令
-/// 已注入但没跑完 → "仍在执行"结果 + 输出收敛后经 onLateOutput 以 prompt
+/// 模型只会看到超时错误。审批阶段把 50s 窗口交给审批门，但**从卡片实际
+/// 展示时才开始计时**（排队 / 后台暂停不计入）；审批过晚、已越过 55s
+/// 响应窗时不再注入（避免 agent 已收到超时后发生"幽灵执行"）。
+/// 命令已注入但没跑完 → "仍在执行"结果 + 输出收敛后经 onLateOutput 以 prompt
 /// 形式回喂（与审批卡「在终端运行」出口同一语义）。
 @MainActor
 final class TerminalMCPServer: ObservableObject {
@@ -367,7 +385,8 @@ final class TerminalMCPServer: ObservableObject {
     /// 从入队起算的软 deadline（必须小于 dsh 的 60s 工具超时，留 5s 传输余量）。
     /// 非 private：测试用极小值验证超时路径，不必真等 55 秒。
     var softDeadline: TimeInterval = 55
-    /// 审批等待上限（含在软 deadline 内）。
+    /// 审批卡**展示后**的等待上限（秒）。由审批门计时；排队等待展示、
+    /// App 切到后台的时间都不算，避免后排队审批在用户没看到时被作废。
     var gateTimeout: TimeInterval = 50
     /// 各阶段比软 deadline 提前的量：保证"仍在执行"由 phase 3 发出，
     /// 不被任何其他路径截胡（响应语义确定，避免竞态）。
@@ -511,20 +530,19 @@ final class TerminalMCPServer: ObservableObject {
 
     private func process(call: QueuedCall) async {
         // ── Phase 1：审批 ──
-        guard let gate else {
+        guard gate != nil else {
             notice("终端命令未执行：审批门未配置（App 内部错误）")
             respond(call, .failure("审批门未配置（App 内部错误），命令未执行"))
             await yieldUntilIdle()
             return
         }
-        let gateBudget = min(gateTimeout, call.remaining - deadlineMargin)
         // 执行目标在**审批之前**取一次：它决定审批卡上写哪台机器/哪个目录，
         // 也决定风险判定按本地还是远端规则算。审批期间用户切了标签的话，
         // 这里记下的目标就是"用户当时批准的那个"，不会被后续切换改写。
         let execution = executor?.commandExecutionTarget ?? .localDefault
         let gateOutcome = await awaitGate(call.command,
                                           execution: execution,
-                                          timeout: gateBudget)
+                                          timeout: gateTimeout)
         if call.resolved { await yieldUntilIdle(); return }
         var approvedTarget = execution
         switch gateOutcome {
@@ -533,7 +551,6 @@ final class TerminalMCPServer: ObservableObject {
             await yieldUntilIdle()
             return
         case .timeout:
-            gate.cancelTerminalCommandRequest()
             respond(call, .failure("用户未在时限内审批（审批卡已关闭），命令没有执行。"))
             await yieldUntilIdle()
             return
@@ -548,6 +565,17 @@ final class TerminalMCPServer: ObservableObject {
                 return
             }
             approvedTarget = approval.target
+        }
+
+        // 审批可能因为排队等展示、或 App 在后台暂停计时而拖过 dsh 的工具调用
+        // 窗口。此时审批本身有效，但再注入会让 agent 在已收到超时后遭遇"幽灵
+        // 执行"（还可能和它的重试撞车），因此 fail-closed 并说清原因。
+        guard call.remaining - deadlineMargin > 0 else {
+            let message = "审批已完成，但 agent 的工具调用已超时，命令没有执行。请让 agent 重新发起请求。"
+            notice("终端命令未执行：\(message)")
+            respond(call, .failure(message))
+            await yieldUntilIdle()
+            return
         }
 
         // ── Phase 2：确认**绑定的会话**仍在、且就绪空闲 ──
@@ -640,12 +668,11 @@ final class TerminalMCPServer: ObservableObject {
     private func awaitGate(_ command: String,
                            execution: CommandExecutionTarget,
                            timeout: TimeInterval) async -> GateOutcome {
-        guard timeout > 0 else { return .timeout }
+        // 审批窗口由门按"卡片实际展示"计时（排队 / 后台都不计入），server 不再
+        // 从入队时刻起抢跑——旧实现正是在这里把没展示的卡静默作废的。
         // ⚠️ 不要用 withTaskGroup 做这个赛跑：task group 在作用域退出时
-        // **隐式等待所有子任务**，挂在"等用户点允许"上的子任务永远不完，
-        // 超时路径赢了 next() 也会卡在组退出（实测：SLEEP 子任务打完 log
-        // 后整个函数再不返回）。改用函数级 continuation + 两个非结构化任务，
-        // 先到先得，OnceResume 保证只应答一次。
+        // **隐式等待所有子任务**，挂在"等用户点允许"上的子任务永远不完。
+        // 函数级 continuation + 非结构化任务即可。
         return await withCheckedContinuation { (continuation: CheckedContinuation<GateOutcome, Never>) in
             let box = OnceResume(continuation)
             Task { @MainActor [weak self] in
@@ -653,16 +680,15 @@ final class TerminalMCPServer: ObservableObject {
                     box.resume(.reject)
                     return
                 }
-                self.gate?.requestTerminalCommand(command, execution: execution) { decision in
+                self.gate?.requestTerminalCommand(command,
+                                                  execution: execution,
+                                                  timeout: timeout) { decision in
                     switch decision {
                     case .allow(let approval): box.resume(.allow(approval))
                     case .reject: box.resume(.reject)
+                    case .expired: box.resume(.timeout)
                     }
                 }
-            }
-            Task {
-                try? await Task.sleep(for: .seconds(timeout))
-                box.resume(.timeout)
             }
         }
     }
