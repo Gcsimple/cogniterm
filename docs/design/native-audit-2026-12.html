@@ -1,0 +1,1037 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CogniTerm · macOS 原生化体验审计与第一阶段方案</title>
+<style>
+  :root {
+    --paper: #fbfbfa;
+    --card: #ffffff;
+    --ink: #1d1d1f;
+    --ink-2: #424245;
+    --muted: #6e6e73;
+    --faint: #8e8e93;
+    --line: #d9d9d5;
+    --line-soft: #e8e8e4;
+    --accent: #0a66d6;
+    --accent-soft: #eaf2fd;
+    --red: #b3261e;
+    --red-soft: #fdecea;
+    --amber: #9a6200;
+    --amber-soft: #fdf3e2;
+    --green: #1c6b3c;
+    --green-soft: #e9f5ee;
+    --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: 400 15px/1.72 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", Arial, sans-serif;
+    letter-spacing: .002em;
+  }
+  .page { max-width: 1120px; margin: 0 auto; padding: 56px 40px 96px; }
+
+  /* ---------- cover ---------- */
+  .cover { padding-bottom: 34px; border-bottom: 1px solid var(--line); }
+  .kicker {
+    font-size: 12px; font-weight: 600; letter-spacing: .14em;
+    text-transform: uppercase; color: var(--accent); margin-bottom: 14px;
+  }
+  h1 { font-size: 40px; line-height: 1.22; margin: 0 0 14px; letter-spacing: -.02em; font-weight: 680; }
+  .lede { font-size: 17px; line-height: 1.75; color: var(--ink-2); max-width: 800px; margin: 0 0 26px; }
+  .meta { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 18px 24px; margin: 0; }
+  .meta div { border-left: 2px solid var(--line); padding-left: 12px; }
+  .meta dt { font-size: 11px; color: var(--faint); letter-spacing: .06em; margin-bottom: 2px; }
+  .meta dd { margin: 0; font-size: 13px; color: var(--ink-2); line-height: 1.5; }
+
+  /* ---------- toc ---------- */
+  .toc { display: flex; flex-wrap: wrap; gap: 8px 10px; padding: 22px 0 8px; }
+  .toc a {
+    font-size: 12.5px; color: var(--ink-2); text-decoration: none;
+    border: 1px solid var(--line); border-radius: 999px; padding: 4px 11px; background: var(--card);
+  }
+  .toc a:hover { border-color: var(--accent); color: var(--accent); }
+
+  /* ---------- sections ---------- */
+  section { padding-top: 46px; }
+  .sec-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; }
+  .sec-num {
+    font: 600 12px/1 var(--mono); color: var(--accent);
+    border: 1px solid var(--line); border-radius: 5px; padding: 5px 7px; background: var(--card);
+  }
+  h2 { font-size: 26px; line-height: 1.3; margin: 0; letter-spacing: -.01em; font-weight: 650; }
+  h3 { font-size: 18px; margin: 34px 0 6px; font-weight: 620; letter-spacing: -.005em; }
+  h4 { font-size: 14.5px; margin: 22px 0 6px; font-weight: 620; }
+  .sub { color: var(--muted); font-size: 14px; margin: 0 0 18px; max-width: 860px; }
+  p { margin: 0 0 12px; }
+  .note {
+    font-size: 13px; color: var(--muted); background: var(--card);
+    border: 1px solid var(--line-soft); border-left: 3px solid var(--line);
+    border-radius: 0 8px 8px 0; padding: 12px 14px; margin: 16px 0;
+  }
+  .note b { color: var(--ink-2); font-weight: 620; }
+
+  code, .path {
+    font-family: var(--mono); font-size: .86em;
+    background: #f0f0ec; border-radius: 4px; padding: 1px 5px; color: #333;
+    white-space: nowrap;
+  }
+  .path { white-space: normal; overflow-wrap: anywhere; }
+
+  /* ---------- chips ---------- */
+  .chip {
+    display: inline-block; font-size: 10.5px; font-weight: 700; line-height: 1.6;
+    letter-spacing: .04em; padding: 0 6px; border-radius: 4px; white-space: nowrap;
+  }
+  .p0 { color: var(--red); background: var(--red-soft); }
+  .p1 { color: var(--amber); background: var(--amber-soft); }
+  .p2 { color: var(--muted); background: #f0f0ec; }
+  .tag { font-size: 10.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; }
+  .tag-blue { color: var(--accent); border-color: #c8daf5; background: var(--accent-soft); }
+  .tag-green { color: var(--green); border-color: #cbe5d6; background: var(--green-soft); }
+
+  /* ---------- table ---------- */
+  .tbl-wrap { overflow-x: auto; margin: 14px 0 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; line-height: 1.62; }
+  thead th {
+    text-align: left; font-weight: 620; font-size: 11.5px; letter-spacing: .05em;
+    color: var(--muted); background: #f6f6f2; padding: 9px 12px; border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  tbody td { padding: 10px 12px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+  tbody tr:last-child td { border-bottom: none; }
+  td.num { font: 600 11px/1.6 var(--mono); color: var(--faint); width: 34px; }
+  td.sev { width: 56px; }
+  td.where { width: 30%; color: var(--ink-2); }
+  td.where .path { font-size: 11.5px; color: #4a4a4f; background: none; padding: 0; }
+  .impact { color: var(--ink-2); }
+  .impact b { font-weight: 620; }
+
+  /* ---------- change cards ---------- */
+  .change {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    padding: 26px 28px 22px; margin: 20px 0; position: relative;
+  }
+  .change-head { display: flex; align-items: flex-start; gap: 14px; margin-bottom: 6px; }
+  .change-idx {
+    flex: none; width: 30px; height: 30px; border-radius: 8px; background: var(--ink); color: #fff;
+    font: 600 14px/30px var(--mono); text-align: center; margin-top: 2px;
+  }
+  .change h3 { margin: 0 0 2px; font-size: 20px; }
+  .change .goal { font-size: 13.5px; color: var(--muted); }
+  .change-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 26px; margin-top: 16px; }
+  .change h4 { margin-top: 0; }
+  ol.steps { margin: 6px 0 0; padding-left: 20px; }
+  ol.steps li { margin-bottom: 7px; font-size: 13.5px; }
+  ul.files { list-style: none; margin: 4px 0 0; padding: 0; font-size: 12.5px; }
+  ul.files li { padding: 5px 0; border-bottom: 1px dashed var(--line-soft); color: var(--ink-2); }
+  ul.files li:last-child { border-bottom: none; }
+  ul.files .path { font-size: 11.5px; }
+  .accept {
+    margin-top: 16px; border: 1px solid #cbe5d6; background: var(--green-soft);
+    border-radius: 10px; padding: 13px 16px;
+  }
+  .accept h4 { margin: 0 0 6px; color: var(--green); font-size: 12px; letter-spacing: .06em; }
+  .accept ul { margin: 0; padding-left: 18px; }
+  .accept li { font-size: 13px; margin: 3px 0; }
+  .out-of-scope {
+    margin-top: 12px; font-size: 12.5px; color: var(--muted);
+    border-top: 1px solid var(--line-soft); padding-top: 10px;
+  }
+  .out-of-scope b { color: var(--ink-2); }
+
+  /* ---------- wireframe ---------- */
+  .wf-frame {
+    margin: 18px 0 10px; border: 1px solid #c9c9c4; border-radius: 12px; overflow: hidden;
+    background: #fff; box-shadow: 0 10px 30px rgba(0,0,0,.07); font-size: 11px; line-height: 1.4;
+    color: #2a2a2c; user-select: none;
+  }
+  .wf-titlebar {
+    height: 46px; display: flex; align-items: center; gap: 10px; padding: 0 12px;
+    background: linear-gradient(#f7f7f4, #eeeeea); border-bottom: 1px solid #d5d5d0;
+  }
+  .lights { display: flex; gap: 7px; margin-right: 4px; }
+  .lights i { width: 11px; height: 11px; border-radius: 50%; border: 1px solid #c4c4bf; background: #e6e6e1; }
+  .wf-tt { display: flex; flex-direction: column; justify-content: center; margin-left: 2px; }
+  .wf-tt b { font-size: 12px; font-weight: 620; }
+  .wf-tt span { font-size: 10px; color: #7b7b80; }
+  .wf-tools { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+  .tb-btn {
+    border: 1px solid #d3d3ce; background: #fff; border-radius: 6px; padding: 3px 8px;
+    font-size: 10.5px; color: #3d3d42; white-space: nowrap;
+  }
+  .tb-btn.primary { background: #eef4fe; border-color: #b9d1f2; color: #14508f; }
+  .wf-body { display: grid; grid-template-columns: 228px minmax(0, 1fr); height: 560px; }
+  .wf-side { border-right: 1px solid #dcdcd7; background: #f4f4f0; display: flex; flex-direction: column; }
+  .side-workspace {
+    display: flex; align-items: center; gap: 6px; padding: 9px 12px; border-bottom: 1px solid #e0e0dc;
+    font-size: 11px;
+  }
+  .side-workspace .nm { font-weight: 600; }
+  .side-workspace .cv { margin-left: auto; color: #92929a; }
+  .side-sec { padding: 10px 8px 2px; }
+  .side-sec > .lbl { font-size: 9.5px; letter-spacing: .08em; color: #8b8b90; padding: 0 6px 4px; }
+  .srow { display: flex; gap: 6px; align-items: flex-start; padding: 5px 6px; border-radius: 5px; }
+  .srow.sel { background: #dfe8f6; }
+  .srow .t { flex: 1; min-width: 0; }
+  .srow .t b { display: block; font-weight: 500; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .srow .t span { display: block; font-size: 9.5px; color: #7c7c82; }
+  .srow .when { font-size: 9.5px; color: #9a9aa0; white-space: nowrap; }
+  .srow .dot { width: 5px; height: 5px; border-radius: 50%; background: #2fa36b; margin-top: 5px; flex: none; }
+  .side-more { padding: 6px 12px 10px; font-size: 10px; color: #6f6f76; }
+  .side-foot {
+    margin-top: auto; display: flex; align-items: center; gap: 6px;
+    border-top: 1px solid #dcdcd7; padding: 7px 10px; font-size: 10px; color: #6f6f76; background: #efefeb;
+  }
+  .side-foot .grow { margin-left: auto; }
+
+  .wf-main { display: grid; grid-template-rows: minmax(0,1fr) auto auto 152px; background: #fff; }
+  .wf-transcript { padding: 10px 16px; overflow: hidden; background: #fff; }
+  .msg-user { margin-left: auto; width: max-content; max-width: 78%; background: #e7effb; border-radius: 8px; padding: 5px 9px; font-size: 11px; margin-bottom: 9px; }
+  .msg-ai { max-width: 84%; font-size: 11px; color: #2f2f33; }
+  .msg-ai .h { font-weight: 620; margin-bottom: 2px; }
+  .msg-ai .line { color: #55555b; }
+  .tool-line { display: flex; align-items: center; gap: 5px; font: 10px/1.5 var(--mono); color: #6a6a70; background: #f7f4ee; border-radius: 5px; padding: 4px 7px; margin: 7px 0; }
+  .tool-line .ok { color: #1c6b3c; }
+
+  .wf-approval { border-top: 1px solid #d9d9d4; background: #faf9f6; padding: 9px 14px 10px; position: relative; }
+  .wf-approval::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: #c98a1e; }
+  .ap-top { display: flex; align-items: center; gap: 7px; font-size: 11px; }
+  .ap-top .ttl { font-weight: 620; }
+  .risk { font-size: 9.5px; font-weight: 700; color: #9a4a00; background: #fbe9d2; border-radius: 3px; padding: 1px 5px; }
+  .ap-code { font: 10.5px/1.6 var(--mono); background: #fff; border: 1px solid #dedad2; border-radius: 5px; padding: 5px 8px; margin: 6px 0; }
+  .ap-meta { display: flex; gap: 12px; font-size: 10px; color: #65656c; flex-wrap: wrap; }
+  .ap-meta b { color: #2f2f33; font-weight: 600; }
+  .anchor { display: inline-block; width: 7px; height: 7px; border-radius: 2px; background: #c98a1e; margin-right: 5px; }
+  .ap-why { font-size: 10px; color: #7a7a80; margin-top: 4px; }
+  .ap-actions { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+  .ap-actions .spacer { margin-left: auto; }
+  .btn {
+    border: 1px solid #cfcfca; background: #fff; border-radius: 5px; padding: 3px 10px;
+    font-size: 10.5px; color: #2f2f33;
+  }
+  .btn.danger { color: #b3261e; border-color: #e2c3bf; background: #fff; }
+  .btn.prom { background: #0a66d6; border-color: #0a66d6; color: #fff; font-weight: 600; }
+  .btn.ghost { border: none; background: none; color: #6f6f76; text-decoration: underline; padding-left: 2px; }
+  .kbd { font-size: 9px; color: #8c8c92; margin-left: 3px; }
+
+  .wf-composer { border-top: 1px solid #e2e2dd; padding: 8px 14px 10px; background: #fff; }
+  .composer-box { border: 1px solid #d5d5d0; border-radius: 7px; padding: 6px 8px; }
+  .composer-box .ph { font-size: 10.5px; color: #a0a0a6; }
+  .composer-row { display: flex; align-items: center; gap: 6px; margin-top: 4px; }
+  .composer-row .right { margin-left: auto; display: flex; gap: 5px; align-items: center; }
+  .send { width: 18px; height: 18px; border-radius: 50%; background: #5b7f9f; color: #fff; text-align: center; font-size: 11px; line-height: 18px; }
+
+  .wf-term { border-top: 1px solid #cfcfca; background: #f5f5f1; display: flex; flex-direction: column; overflow: hidden; }
+  .term-tabs { display: flex; align-items: center; gap: 2px; padding: 3px 6px; border-bottom: 1px solid #deded9; }
+  .tab { display: flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 5px; font-size: 10px; color: #5f5f65; }
+  .tab.on { background: #fff; border: 1px solid #d8d8d3; color: #232326; font-weight: 600; }
+  .tab .d { width: 5px; height: 5px; border-radius: 50%; background: #2fa36b; }
+  .term-tool { display: flex; align-items: center; gap: 8px; padding: 3px 9px; border-bottom: 1px solid #e2e2dd; font-size: 9.5px; color: #77777d; }
+  .term-tool .cmd { font-family: var(--mono); color: #8c8c92; }
+  .term-tool .grow { margin-left: auto; }
+  .term-tool .ico { border: 1px solid #dcdcd7; background: #fff; border-radius: 4px; padding: 0 5px; font-size: 9px; }
+  .term-body { flex: 1; padding: 5px 10px; font: 10px/1.5 var(--mono); color: #3a3a3e; background: #fdfdfb; overflow: hidden; }
+  .term-body .p { color: #1c6b3c; }
+
+  .badge {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 15px; height: 15px; border-radius: 50%; background: var(--accent); color: #fff;
+    font: 700 9px/1 var(--mono); vertical-align: 1px; margin-right: 3px; flex: none;
+  }
+  .badge.invert { background: #fff; color: var(--accent); border: 1px solid var(--accent); }
+
+  /* annotations */
+  .ann { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 8px 26px; margin: 14px 0 4px; }
+  .ann div { font-size: 12.5px; color: var(--ink-2); padding-left: 2px; }
+  .ann b { display: inline-block; margin-right: 4px; }
+
+  /* state cards */
+  .states { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 14px; margin: 12px 0 4px; }
+  .state-card { border: 1px solid var(--line); border-radius: 10px; background: #fff; padding: 12px 14px; }
+  .state-card .cap { font-size: 11px; letter-spacing: .05em; color: var(--muted); margin-bottom: 8px; }
+  .state-card h5 { margin: 0 0 6px; font-size: 13px; font-weight: 620; }
+  .state-card p { font-size: 11.5px; color: var(--muted); margin: 8px 0 0; line-height: 1.6; }
+  .mini-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+  .mini-actions .btn { font-size: 9.5px; padding: 2px 7px; }
+
+  /* flow strip */
+  .flow { display: flex; align-items: stretch; gap: 0; margin: 18px 0 6px; }
+  .step { flex: 1; border: 1px solid var(--line); background: #fff; border-radius: 9px; padding: 11px 13px; }
+  .step h5 { margin: 0 0 4px; font-size: 12px; font-weight: 620; }
+  .step p { margin: 0; font-size: 11px; color: var(--muted); line-height: 1.55; }
+  .arrow { flex: none; width: 34px; display: flex; align-items: center; justify-content: center; color: #a7a7ad; font-size: 15px; }
+
+  /* backlog */
+  .backlog { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px 26px; }
+  .backlog div { font-size: 13px; color: var(--ink-2); border-left: 2px solid var(--line); padding-left: 12px; }
+  .backlog b { color: var(--ink); font-weight: 620; display: block; margin-bottom: 1px; }
+
+  footer { margin-top: 56px; border-top: 1px solid var(--line); padding-top: 18px; font-size: 12px; color: var(--faint); }
+
+  @media (max-width: 900px) {
+    .page { padding: 34px 20px 70px; }
+    h1 { font-size: 31px; }
+    .meta { grid-template-columns: repeat(2, minmax(0,1fr)); }
+    .change-grid { grid-template-columns: 1fr; gap: 16px; }
+    .wf-body { grid-template-columns: 188px minmax(0,1fr); }
+    .ann, .backlog, .states { grid-template-columns: 1fr; }
+    .flow { flex-direction: column; }
+    .arrow { width: auto; height: 24px; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+<header class="cover">
+  <div class="kicker">设计审计 · 第一阶段</div>
+  <h1>CogniTerm macOS 原生化体验审计</h1>
+  <p class="lede">
+    CogniTerm 把 AI agent 与用户 shell 合进同一个 PTY 执行平面，这个产品判断是成立的；
+    但界面目前更像「一个 SwiftUI 窗口里嵌了一块终端」，而不是「一个 macOS 终端」。
+    本文基于 0.2.2 的界面实现逐屏走查，先给问题分级与代码依据，再收敛成 3 个可落地的第一阶段改动，
+    并重绘命令审批这一核心流程的界面示意。
+  </p>
+  <dl class="meta">
+    <div><dt>审计对象</dt><dd>main @ 774224d（0.2.2）</dd></div>
+    <div><dt>审计范围</dt><dd>App/Sources/Views 全部 17 个视图，及窗口、菜单、设置 Scene</dd></div>
+    <div><dt>方法</dt><dd>逐文件读实现 → 按 6 条主流程走查 → 对照 macOS 交互惯例</dd></div>
+    <div><dt>产出</dt><dd>流程问题清单、原生化差距、3 个改动、审批流程线框</dd></div>
+  </dl>
+</header>
+
+<nav class="toc">
+  <a href="#method">0 审计口径</a>
+  <a href="#flows">1 关键流程走查</a>
+  <a href="#native">2 macOS 原生化差距</a>
+  <a href="#phase1">3 第一阶段方案</a>
+  <a href="#wireframe">4 线框与状态示意</a>
+  <a href="#backlog">5 不在本期</a>
+</nav>
+
+<!-- ============ 0 ============ -->
+<section id="method">
+  <div class="sec-head"><span class="sec-num">00</span><h2>审计口径</h2></div>
+  <p class="sub">只评估现有实现里真实存在的界面与状态，不引入新功能假设。严重度按「是否让人做错决定 / 是否卡住主流程」划分，不按实现成本。</p>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>等级</th><th>判据</th><th>处理策略</th></tr></thead>
+      <tbody>
+        <tr><td><span class="chip p0">P0</span></td><td>会让人漏看关键决策、丢失状态，或首启无法正常开始</td><td>第一阶段必须解决</td></tr>
+        <tr><td><span class="chip p1">P1</span></td><td>主流程存在明显绕路、语义冲突或不符合 macOS 习惯，但可绕过</td><td>第一阶段选做 2 项，其余排期</td></tr>
+        <tr><td><span class="chip p2">P2</span></td><td>打磨项：层级、文案、光标、本地化，不影响完成流程</td><td>随手修 / 第二阶段</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="note">
+    <b>先说明三条已确认的事实</b>，后文所有判断都建在这三条上：① 全仓库没有一处 <code>.toolbar</code> 或 <code>navigationTitle</code>，窗口标题栏只承载标题与侧栏开关；② 终端面板的「工具条」是自绘的一行图标，不是系统工具栏；③ 错误几乎全部通过 <code>conversation.appendSystem(...)</code> 写进对话流，以 <code>.caption2</code> 灰字呈现。
+  </div>
+</section>
+
+<!-- ============ 1 ============ -->
+<section id="flows">
+  <div class="sec-head"><span class="sec-num">01</span><h2>关键流程走查</h2></div>
+  <p class="sub">六条流程共 27 个问题：P0 4 个、P1 15 个、P2 8 个。每条都附界面/组件依据，行号对应 0.2.2 源码。</p>
+
+  <h3>1.1 首次启动</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>#</th><th>严重度</th><th>问题</th><th>界面依据</th><th>为什么痛</th></tr></thead>
+      <tbody>
+        <tr>
+          <td class="num">1</td><td class="sev"><span class="chip p0">P0</span></td>
+          <td>引导是一张没有关闭/跳过入口的模态 sheet，唯一出口是填 Key 或点「先进入演示模式」</td>
+          <td class="where"><span class="path">OnboardingView.swift:13-71</span>；由 <span class="path">MainSplitView.swift:195-197</span> 以 <code>.sheet</code> 弹出</td>
+          <td class="impact">用户此时还没看到产品全貌，却必须先交出凭据或承认自己在「演示」。没有「稍后再说」的逃生舱，首次体验是<b>被要求</b>而不是被邀请。</td>
+        </tr>
+        <tr>
+          <td class="num">2</td><td class="sev"><span class="chip p0">P0</span></td>
+          <td>引导只讲 API Key，不讲 agent 的工作区边界；同一时刻后台已静默把工作区定为 <code>~/CogniTerm</code></td>
+          <td class="where"><span class="path">MainSplitView.swift:65-67</span> 自动落默认工作区；<span class="path">OnboardingView.swift:22</span> 文案只提 Keychain</td>
+          <td class="impact">「agent 能读写哪里」是这个产品第一权限问题，却在首启时完全不可见。之后用户第一次看到审批卡才反推工作区，<b>授权认知滞后于授权事实</b>。</td>
+        </tr>
+        <tr>
+          <td class="num">3</td><td class="sev"><span class="chip p1">P1</span></td>
+          <td>「先进入演示模式」与主按钮并列，但没说清它是一条完整的无 Key 路径</td>
+          <td class="where"><span class="path">OnboardingView.swift:51-66</span></td>
+          <td class="impact">用户不确定演示是否会限制功能，往往退出去找 Key，把可用的产品当成未完成品。</td>
+        </tr>
+        <tr>
+          <td class="num">4</td><td class="sev"><span class="chip p2">P2</span></td>
+          <td>「需要 API Key」用黄色状态点，与「启动中」的橙色、错误的红色语义接近</td>
+          <td class="where"><span class="path">SidebarView.swift:593-601</span></td>
+          <td class="impact">黄色在 macOS 里是警告色。一个「等你填 Key」的中性状态被涂成告警，真正的警告反而不显眼。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>1.2 会话创建</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>#</th><th>严重度</th><th>问题</th><th>界面依据</th><th>为什么痛</th></tr></thead>
+      <tbody>
+        <tr>
+          <td class="num">5</td><td class="sev"><span class="chip p0">P0</span></td>
+          <td>窗口是 <code>WindowGroup</code>，⌘N 落到系统「新建窗口」，而 sidecar / 会话 / 终端都是进程级单例，第二个窗口会把 <code>sidecar.conversation</code> 抢走</td>
+          <td class="where"><span class="path">CogniTermApp.swift:20-24</span>；<span class="path">MainSplitView.swift:64</span> 在 <code>.task</code> 里重新绑定 conversation</td>
+          <td class="impact">旧窗口从此收不到审批卡——<b>agent 的请求会挂死到超时</b>。这是 macOS 默认多窗口能力与全局状态模型的直接冲突，且用户完全无从察觉。</td>
+        </tr>
+        <tr>
+          <td class="num">6</td><td class="sev"><span class="chip p1">P1</span></td>
+          <td>「新会话」是侧栏 List 里的一行 <code>.plain</code> 按钮，没有选中态、hover、键盘可达，也没有菜单项</td>
+          <td class="where"><span class="path">SidebarView.swift:54-65</span>；窗口级无工具栏（<span class="path">CogniTermApp.swift</span> 全文无 <code>.toolbar</code>）</td>
+          <td class="impact">这是产品的「开始」动作，却藏在侧栏顶部一个既不像按钮也不像行的位置；文件菜单里也没有对应项。</td>
+        </tr>
+        <tr>
+          <td class="num">7</td><td class="sev"><span class="chip p1">P1</span></td>
+          <td>新建 / 恢复会话后，只有对话流里一条灰色系统行作为反馈；侧栏「当前」节没有切换动效或焦点转移</td>
+          <td class="where"><span class="path">SidecarService.swift:649-650、716-717</span></td>
+          <td class="impact">用户按了「新会话」后，最显眼的变化是对话区被清空——容易被理解为「内容丢了」而不是「开了新的」。</td>
+        </tr>
+        <tr>
+          <td class="num">8</td><td class="sev"><span class="chip p1">P1</span></td>
+          <td>切换工作区要重建 sidecar（stop + start），但界面只把状态点变橙，没有进度或禁用说明</td>
+          <td class="where"><span class="path">MainSplitView.swift:608-623</span>；状态色见 <span class="path">SidebarView.swift:593-601</span></td>
+          <td class="impact">重建期间发消息会失败，用户只看到「prompt 失败」，不知道是自己刚换了目录。</td>
+        </tr>
+        <tr>
+          <td class="num">9</td><td class="sev"><span class="chip p2">P2</span></td>
+          <td>侧栏只露最近 5 条，搜索只在「查看全部」的 sheet 里</td>
+          <td class="where"><span class="path">SidebarView.swift:45、370-380、828-857</span></td>
+          <td class="impact">历史是终端类产品的高频入口，却要先点开弹层才能搜。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>1.3 命令审批（产品核心）</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>#</th><th>严重度</th><th>问题</th><th>界面依据</th><th>为什么痛</th></tr></thead>
+      <tbody>
+        <tr>
+          <td class="num">10</td><td class="sev"><span class="chip p0">P0</span></td>
+          <td>审批卡挂在可滚动对话流的末尾，且没有任何窗口级提醒；用户在看终端或切到别的 App 时不会知道有请求</td>
+          <td class="where"><span class="path">MainSplitView.swift:258-284</span> 卡片位于 TrajectoryView 之后、Composer 之前；<span class="path">TrajectoryView.swift:10-42</span> 整块可滚</td>
+          <td class="impact">审批有超时窗口（README 记为 50s）。请求既可能被滚出视野，也可能被用户错过——<b>核心流程靠用户自己盯着看</b>。</td>
+        </tr>
+        <tr>
+          <td class="num">11</td><td class="sev"><span class="chip p1">P1</span></td>
+          <td>一屏四个按钮：取消 / 拒绝 / 在终端运行 / 允许；「拒绝」还绑了 ⌘R，和「重启 shell」同键</td>
+          <td class="where"><span class="path">ApprovalCardView.swift:79-92</span>；⌘R 重启见 <span class="path">CogniTermApp.swift:123-124</span></td>
+          <td class="impact">「取消」与「拒绝」的差别只写在系统提示里，用户要读两遍才敢点；⌘R 的肌肉记忆是重启，这里却是否决。</td>
+        </tr>
+        <tr>
+          <td class="num">12</td><td class="sev"><span class="chip p1">P1</span></td>
+          <td>Return 默认动作是「允许」且 tint 橙色；橙色同时承担风险徽章、警告条、折叠提示</td>
+          <td class="where"><span class="path">ApprovalCardView.swift:45-51、89-92</span>；橙色还用于 <span class="path">MainSplitView.swift:387</span>、<span class="path">TerminalPaneView.swift:1671</span></td>
+          <td class="impact">默认按钮应表达「这是这个窗口最可能的动作」，但一个允许执行破坏性命令的按钮用警告色，等于<b>用警示色鼓励确认</b>。</td>
+        </tr>
+        <tr>
+          <td class="num">13</td><td class="sev"><span class="chip p1">P1</span></td>
+          <td>风险只以若干原始标签平铺（如「写操作」「工作区之外」），没有等级，也没有「为什么需要你决定」</td>
+          <td class="where"><span class="path">ApprovalCardView.swift:27-35、45-51</span></td>
+          <td class="impact">标签是给实现看的枚举，不是给人做决定的依据。用户无法在三秒内判断该不该放行。</td>
+        </tr>
+        <tr>
+          <td class="num">14</td><td class="sev"><span class="chip p1">P1</span></td>
+          <td>「目标终端：本地」只是一行小字，与真正会执行命令的终端面板在视觉上没有任何关联</td>
+          <td class="where"><span class="path">ApprovalCardView.swift:156-175</span>；终端面板在 <span class="path">MainSplitView.swift:299-327</span></td>
+          <td class="impact">多会话后「命令发到哪」是唯一的安全可见面，但它和终端标签之间没有锚点，用户切了标签就无法确认。</td>
+        </tr>
+        <tr>
+          <td class="num">15</td><td class="sev"><span class="chip p2">P2</span></td>
+          <td>「始终允许该命令」是卡内勾选框，勾了再点允许才生效，但作用域边界（cwd）不在卡内显示</td>
+          <td class="where"><span class="path">ApprovalCardView.swift:74-78、102-110</span></td>
+          <td class="impact">沉淀规则是长期副作用，却用一个临时勾选框承载；用户不容易意识到自己在改未来的默认行为。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>1.4 终端面板</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>#</th><th>严重度</th><th>问题</th><th>界面依据</th><th>为什么痛</th></tr></thead>
+      <tbody>
+        <tr>
+          <td class="num">16</td><td class="sev"><span class="chip p1">P1</span></td>
+          <td>工具条一行 11 个纯图标按钮（SSH 会话再多一个密码图标），外加宠物按钮，全部没有文字、只能靠 tooltip 发现；且与「终端」菜单大量重复</td>
+          <td class="where"><span class="path">TerminalPaneView.swift:1717-1811</span>；菜单 <span class="path">CogniTermApp.swift:103-148</span></td>
+          <td class="impact">复制、粘贴、字号这些小动作占满最贵的一行横向空间，真正的会话信息（shell、目录）被挤到左侧小字。</td>
+        </tr>
+        <tr>
+          <td class="num">17</td><td class="sev"><span class="chip p1">P1</span></td>
+          <td>标签栏 26pt + 两条分隔线 + 工具条 28pt = 56pt chrome，在「18 行」的目标里先吃掉近 4 行</td>
+          <td class="where"><span class="path">TerminalPanelSizing.swift:34-41</span>；<span class="path">TerminalTabBar.swift:70</span></td>
+          <td class="impact">面板高度算法是按行算的，但顶部装饰没跟着一起瘦身；用户看到的行数总比承诺的少。</td>
+        </tr>
+        <tr>
+          <td class="num">18</td><td class="sev"><span class="chip p1">P1</span></td>
+          <td>分隔条是 4pt 自绘矩形 + DragGesture，没有 resize 光标；折叠入口同时有双击、⌘J、右键菜单三种</td>
+          <td class="where"><span class="path">MainSplitView.swift:452-505</span></td>
+          <td class="impact">没有光标提示，用户不会知道这条 4pt 能拖；双击已经用于折叠，右键又给同一动作，手势语义拥挤。</td>
+        </tr>
+        <tr>
+          <td class="num">19</td><td class="sev"><span class="chip p2">P2</span></td>
+          <td>SSH 标签的关闭按钮只在 hover 或选中时出现；本地标签永远没有关闭入口</td>
+          <td class="where"><span class="path">TerminalTabBar.swift:131-142</span></td>
+          <td class="impact">可关闭与不可关闭没有统一的视觉语言，用户只能靠记忆。</td>
+        </tr>
+        <tr>
+          <td class="num">20</td><td class="sev"><span class="chip p2">P2</span></td>
+          <td>shell 停止时只有底部一条橙色横条，没有居中空状态，也没有「上次为什么退出」</td>
+          <td class="where"><span class="path">TerminalPaneView.swift:1863-1876</span></td>
+          <td class="impact">终端是这块区域的主体，主体消失时界面只剩一条小字，视觉重心落空。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>1.5 设置</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>#</th><th>严重度</th><th>问题</th><th>界面依据</th><th>为什么痛</th></tr></thead>
+      <tbody>
+        <tr>
+          <td class="num">21</td><td class="sev"><span class="chip p1">P1</span></td>
+          <td>设置是固定 480×460 的单页 Form，四段内容挤一列，端点编辑再嵌一层 sheet；窗口不可调大、也没有分页</td>
+          <td class="where"><span class="path">CogniTermApp.swift:32-36</span>；<span class="path">SettingsView.swift:42-126</span></td>
+          <td class="impact">macOS 设置窗口的惯例是「可缩放 + 工具栏式分页」。这里把 4 类配置塞进一屏，永远要滚。</td>
+        </tr>
+        <tr>
+          <td class="num">22</td><td class="sev"><span class="chip p1">P1</span></td>
+          <td>底部「保存设置 / 保存并重连」两个按钮；策略区却写着「审批立即生效、沙箱与遥测需重连」</td>
+          <td class="where"><span class="path">SettingsView.swift:104-123</span></td>
+          <td class="impact">macOS 设置默认即时生效、没有保存按钮。这里让用户同时管理「保存」和「生效时机」两件事，还得记住哪项要重连。</td>
+        </tr>
+        <tr>
+          <td class="num">23</td><td class="sev"><span class="chip p1">P1</span></td>
+          <td>API Key 是「存入 Keychain」按钮（显式提交），其它字段走「保存设置」；同一表单两套提交语义</td>
+          <td class="where"><span class="path">SettingsView.swift:44-57、114-123</span></td>
+          <td class="impact">用户无法预判「我改了 Key 但没点保存设置，会不会丢」；实际上两者是分开落盘的。</td>
+        </tr>
+        <tr>
+          <td class="num">24</td><td class="sev"><span class="chip p2">P2</span></td>
+          <td>改完关窗即丢失未保存更改，没有 dirty 标记，也没有关闭前确认</td>
+          <td class="where"><span class="path">SettingsView.swift:127</span> 仅 <code>.onAppear(perform: load)</code></td>
+          <td class="impact">典型的「以为存了其实没存」，在配置类界面里代价最高。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>1.6 会话重放</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th>#</th><th>严重度</th><th>问题</th><th>界面依据</th><th>为什么痛</th></tr></thead>
+      <tbody>
+        <tr>
+          <td class="num">25</td><td class="sev"><span class="chip p1">P1</span></td>
+          <td>重放视图把协议值直接呈现：状态徽章 <code>rawValue</code>、<code>stopReason</code>、工具 status 都是英文</td>
+          <td class="where"><span class="path">SessionReplayView.swift:90-101、107-113、133-139</span></td>
+          <td class="impact">中文界面里突然出现 <code>completed</code> / <code>cancelled</code>，像在看日志而不是看会话。</td>
+        </tr>
+        <tr>
+          <td class="num">26</td><td class="sev"><span class="chip p2">P2</span></td>
+          <td>计划区把「状态」放在 label 位、把「标题」放在 value 位，层级倒置</td>
+          <td class="where"><span class="path">SessionReplayView.swift:31-39</span></td>
+          <td class="impact">扫一眼全是 pending / completed，真正的步骤名被推到右侧。</td>
+        </tr>
+        <tr>
+          <td class="num">27</td><td class="sev"><span class="chip p2">P2</span></td>
+          <td>「在此上下文继续」不会重放历史，这个关键差异只写在 tooltip 里</td>
+          <td class="where"><span class="path">SidebarView.swift:765-772、788-790</span></td>
+          <td class="impact">用户以为会在旧对话上继续，实际进入的是一段看不见的上下文——这是本产品最容易被误解的一步。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ============ 2 ============ -->
+<section id="native">
+  <div class="sec-head"><span class="sec-num">02</span><h2>macOS 原生化差距</h2></div>
+  <p class="sub">差距不在「用了多少系统控件」，而在几个结构性位置：窗口是谁、导航在哪、动作去哪找、状态怎么说。下面按区域列现状与系统惯例的偏离。</p>
+
+  <div class="tbl-wrap">
+    <table>
+      <thead><tr><th style="width:130px">区域</th><th>现状（有依据）</th><th>macOS 惯例</th><th>差距判断</th></tr></thead>
+      <tbody>
+        <tr>
+          <td><b>窗口与标题栏</b></td>
+          <td>声明了 <code>.windowToolbarStyle(.unified)</code>，但全仓库没有 <code>.toolbar</code> / <code>navigationTitle</code>；标题栏只有「CogniTerm」+ 侧栏开关，右侧整段留白</td>
+          <td>统一工具栏承载标题、副标题与 3–5 个主操作；窗口内主要对象（当前会话、工作区）体现在标题/副标题</td>
+          <td>有外壳无内容。用户找不到「新建会话」「历史」「终端开关」的窗口级入口</td>
+        </tr>
+        <tr>
+          <td><b>侧栏</b></td>
+          <td><code>VStack</code> + <code>Divider</code> + <code>List</code>，行是 <code>Button</code> + <code>.plain</code>，分节用 <code>Text</code> 标题；无 selection 绑定</td>
+          <td>侧栏用可选中行（source list），有强调色选中态、hover、上下键遍历、Return 打开，分组标题小号大写</td>
+          <td>视觉像侧栏、行为不像侧栏：无法用键盘操作，也没有「当前位置」的持久表达</td>
+        </tr>
+        <tr>
+          <td><b>工具栏</b></td>
+          <td>唯一工具栏是终端面板自绘的 11 图标行（外加宠物按钮，<span class="path">TerminalPaneView.swift:1717</span>）</td>
+          <td>窗口级工具栏放全局动作；面板级用一两个分段控件或溢出菜单，图标必须可解释</td>
+          <td>层级错位：全局动作没有工具栏，局部动作却占了最宽的一行</td>
+        </tr>
+        <tr>
+          <td><b>菜单</b></td>
+          <td>只新增了「终端」一个自定义菜单；文件/显示/帮助菜单里没有新会话、关闭会话、显示侧栏、显示终端、文档入口</td>
+          <td>File：New / New Tab / Close；View：Show Sidebar、Show/Hide 面板；Help：文档与反馈</td>
+          <td>主要动作只存在于界面局部；⌘N 被系统「新建窗口」占用，且这个窗口并不安全（见 P0-5）</td>
+        </tr>
+        <tr>
+          <td><b>快捷键语义</b></td>
+          <td>⌘R 既是「拒绝审批」又是「重启 shell」；⌘W 在本地会话时回落成关窗口；⌘1…9 只在多于一个会话时才出现在菜单里</td>
+          <td>同一修饰键组合全局唯一；菜单结构稳定，不用「按状态增删项」来表达可用性</td>
+          <td>键位会随状态改变含义，用户无法建立稳定肌肉记忆</td>
+        </tr>
+        <tr>
+          <td><b>设置</b></td>
+          <td>固定 480×460 单页、底部保存按钮、Key 单独提交、端点编辑再开 sheet</td>
+          <td>可缩放窗口 + 顶部分页（General / Models / Policy…），改动即时生效，无保存按钮</td>
+          <td>表单心智与 macOS 设置相反：这里像安装向导</td>
+        </tr>
+        <tr>
+          <td><b>空状态</b></td>
+          <td>对话区空状态是图标 + 两行说明，无主操作（<span class="path">TrajectoryView.swift:47-61</span>）；侧栏空状态是两行灰字（<span class="path">SidebarView.swift:345-352</span>）</td>
+          <td>空状态 = 一句解释 + 一个明确主按钮（新建 / 选择 / 导入）</td>
+          <td>新用户第一屏没有「下一步做什么」的按钮，只能自己找侧栏</td>
+        </tr>
+        <tr>
+          <td><b>错误提示</b></td>
+          <td>错误统一 <code>appendSystem</code> 进对话流，<code>.caption2</code> 灰色居中；连接失败详情藏在上下文弹层 + 诊断开关</td>
+          <td>就地 inline banner / alert，含原因、影响范围与一个恢复动作；诊断信息折叠在「详细信息」</td>
+          <td>错误被降级成日志：没有恢复动作，也没有「这件事坏了什么」的判断</td>
+        </tr>
+        <tr>
+          <td><b>状态表达</b></td>
+          <td>颜色语义重叠：橙 = 启动中 / 风险 / 运行中 / 目录分歧 / 未保存密码；黄 = 需要 Key；绿 = 已连接 / 成功</td>
+          <td>一种色只表达一种语义；状态用「圆点 + 文字」成对出现，不单靠颜色</td>
+          <td>颜色过载导致所有提示看起来一样急，最后都不急</td>
+        </tr>
+        <tr>
+          <td><b>文字层级</b></td>
+          <td>大量核心信息用 <code>.caption2</code>（约 10–11pt）：审批卡目标、目录、风险、错误、连接状态</td>
+          <td>正文 13pt 起，辅助信息用颜色/字重区分，而不是一路压小字号</td>
+          <td>层级靠缩小实现，扫读成本高；在高分屏上也显脏</td>
+        </tr>
+        <tr>
+          <td><b>可访问性</b></td>
+          <td>图标按钮只有 <code>.help</code>，没有 <code>.accessibilityLabel</code>；状态圆点无标签；审批风险以颜色胶囊表达</td>
+          <td>图标按钮必须有可读标签；状态需文字冗余；支持键盘遍历与 VoiceOver 分组</td>
+          <td>VoiceOver 无法读出「第 3 个按钮是重启 shell」，侧栏也无法遍历</td>
+        </tr>
+        <tr>
+          <td><b>本地化一致性</b></td>
+          <td>协议原值直出（<code>completed</code>、<code>run_in_terminal</code>、<code>NO FILES FOUND</code>）与中文标签混排</td>
+          <td>面向用户的文本全部本地化；协议标识只在诊断区出现</td>
+          <td>用户以为界面没做完，实际是没翻译</td>
+        </tr>
+        <tr>
+          <td><b>多窗口</b></td>
+          <td><code>WindowGroup</code> 允许开多个窗口，但 sidecar、会话集合、焦点、引用都是单例</td>
+          <td>要么单窗口（一个主窗口 + 设置），要么每个窗口一套独立文档/会话状态</td>
+          <td>默认能力与状态模型不匹配，是当前最危险的一处原生行为</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="note">
+    <b>一个总的判断：</b>现有界面在「控件选择」上其实相当克制（系统按钮、系统色、<code>Form(.grouped)</code>、<code>List(.sidebar)</code> 都在用），真正缺的是<b>结构</b>——窗口没有工具栏、侧栏没有选择语义、菜单没有入口、状态没有出口。这正是「macOS 原生化不好」的体感来源：不是长得不像，而是用起来不像。
+  </div>
+</section>
+
+<!-- ============ 3 ============ -->
+<section id="phase1">
+  <div class="sec-head"><span class="sec-num">03</span><h2>第一阶段：3 个改动</h2></div>
+  <p class="sub">取舍原则：先修「会让人做错决定 / 卡住流程」的结构问题，再修核心流程，最后修配置界面。三件事都只动视图层与 Scene 装配，不碰 ACP、PTY、沙箱与协议。</p>
+
+  <!-- change 1 -->
+  <div class="change">
+    <div class="change-head">
+      <div class="change-idx">1</div>
+      <div>
+        <h3>窗口外壳：把主操作放回标题栏与菜单</h3>
+        <div class="goal">目标：让「新会话、历史、终端开关、设置」在窗口级一眼可见、一键可达，并消除多窗口造成的状态分裂。</div>
+      </div>
+    </div>
+    <div class="change-grid">
+      <div>
+        <h4>交互说明</h4>
+        <ol class="steps">
+          <li><b>统一工具栏</b>：左侧标题「CogniTerm」，副标题「<span class="path">~/CogniTerm</span> · DeepSeek-V41-Flash」；右侧依次为「搜索历史」「新会话 ＋」「终端面板开关」「更多」四个入口。副标题随工作区与模型实时变化，让窗口自己回答「我在哪、用的是谁」。</li>
+          <li><b>菜单补全</b>：File 增加「新建会话 ⌘N」「新建 SSH 会话… ⇧⌘N」「关闭 SSH 标签 ⌥⌘W」；View 增加「显示/隐藏侧栏 ⌃⌘S」「显示/隐藏终端 ⌘J」「实际字号 ⌘0」；Help 增加「使用文档」「报告问题」。现有「终端」菜单保留终端专属动作，移除其中属于 File/View 的项。</li>
+          <li><b>侧栏改为原生选择行</b>：<code>List(selection:)</code> + 分组标题；「当前」行常驻选中态，「最近」行 hover 高亮、↑↓ 遍历、Return 预览。空状态给一个主按钮「新建会话」，而不是两行灰字。</li>
+          <li><b>单窗口</b>：主窗口由 <code>WindowGroup</code> 改为单个 <code>Window</code>，⌘N 让给「新建会话」。多窗口需要每个窗口一套会话/审批状态，那是架构工作，不放在设计阶段糊过去。</li>
+          <li><b>空状态带主操作</b>：对话区空状态从「图标 + 说明」改为「说明 + 主按钮（新建会话 / 选择工作区 / 演示模式）」，与工具栏「＋」指向同一动作。</li>
+        </ol>
+      </div>
+      <div>
+        <h4>涉及视图</h4>
+        <ul class="files">
+          <li><span class="path">App/Sources/CogniTermApp.swift</span><br>Window scene、<code>.commands</code> 补 File / View / Help</li>
+          <li><span class="path">App/Sources/Views/MainSplitView.swift</span><br>挂 <code>.toolbar</code> 与 <code>.navigationTitle/Subtitle</code>，接线 toolbar 动作</li>
+          <li><span class="path">App/Sources/Views/SidebarView.swift</span><br>List selection、空状态 CTA、去掉「新会话」伪行</li>
+          <li><span class="path">App/Sources/Views/TrajectoryView.swift</span><br>空状态加动作区</li>
+        </ul>
+        <div class="out-of-scope"><b>不做：</b>不改侧栏信息架构（仍是上下文 / 当前 / 最近 / 底栏四段），不新增命令面板；终端工具条瘦身依赖本期菜单先补齐，排在 5.1。</div>
+      </div>
+    </div>
+    <div class="accept">
+      <h4>验收标准</h4>
+      <ul>
+        <li>⌘N 建立新会话；⇧⌘N 打开 SSH 表单；⌥⌘W 关闭当前 SSH 标签；⌘J 折叠/展开终端；⌃⌘S 显隐侧栏——五项均不依赖鼠标。</li>
+        <li>菜单栏存在并可用：文件 / 编辑 / 显示 / 终端 / 窗口 / 帮助；「终端」菜单不再包含 File/View 职责的项。</li>
+        <li>侧栏可用 ↑↓ 移动、Return 打开、Tab 进入；VoiceOver 能读出分组名与行标题；鼠标悬停有高亮。</li>
+        <li>开第二个主窗口不再可能（或：第二窗口打开后，原窗口仍能正常收到审批卡——二选一，本期取前者）。</li>
+        <li>空工作区首次进入时，对话区与侧栏各有一个可点的「新建会话」入口。</li>
+        <li>窗口缩到最小 960×600 时，工具栏四项与副标题不换行、不截断到不可读。</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- change 2 -->
+  <div class="change">
+    <div class="change-head">
+      <div class="change-idx">2</div>
+      <div>
+        <h3>审批卡：从「四个按钮」收敛成「一次决策」</h3>
+        <div class="goal">目标：三秒内回答四件事——要跑什么、在哪跑、风险多大、按哪个键；并且永远不会被滚出视野。</div>
+      </div>
+    </div>
+    <div class="change-grid">
+      <div>
+        <h4>交互说明</h4>
+        <ol class="steps">
+          <li><b>固定待决策区</b>：审批卡从对话流末尾移到「对话区与输入框之间」的常驻槽位，对话流高度自动让位；卡片出现时不再依赖用户往下滚，也不会被新消息顶走。</li>
+          <li><b>信息分三层</b>：第一层一行结论（工具 + 动作 + 风险等级）；第二层命令原文（等宽、可选中、可复制）；第三层目标与影响（终端名 · shell · 目录，以及「允许后会发生什么」）。风险标签升级为「低 / 中 / 高」三档徽章，原始标签降为一行原因说明。</li>
+          <li><b>目标终端锚点</b>：卡片目标行的左侧色条与终端面板对应标签使用同一强调色；点击目标行直接激活那个终端标签。这样「命令发到哪」不再是一句说明，而是一个可验证的动作。</li>
+          <li><b>按钮收敛</b>：常规风险只有两个主决策——「拒绝 Esc」「允许执行 Return」；「取消本轮」降为卡片右上角的文字动作，与「拒绝」在语义上真正分开（拒绝 = 只否这条，取消 = 停掉本轮）。「在终端运行」作为第三个选项，只在中高风险时出现。</li>
+          <li><b>高风险改默认</b>：判定为高风险时，主按钮（Return）变为「在终端运行」；「允许执行」降为普通按钮，点击后原地变成「确认允许」，需要第二次点击。默认动作永远不指向「让 agent 直接执行危险命令」。</li>
+          <li><b>记住规则降级</b>：卡内勾选框去掉，改为「允许」旁的下拉「允许并记住此命令…」，并明写作用域（当前工作区 + 命令原文）。避免顺手勾选造成长期放行。</li>
+          <li><b>出现即可见</b>：卡片出现时窗口轻微提示（Dock 图标 bounce 一次，若已开启通知则发一条本地通知），卡片获得键盘焦点，←→ 在按钮间移动，⌘. 停止本轮。</li>
+        </ol>
+      </div>
+      <div>
+        <h4>涉及视图</h4>
+        <ul class="files">
+          <li><span class="path">App/Sources/Views/ApprovalCardView.swift</span><br>风险分级、按钮重排、目标行锚点、记住规则下拉</li>
+          <li><span class="path">App/Sources/Views/MainSplitView.swift</span><br>新增 pinned 决策槽（对话区与 Composer 之间）</li>
+          <li><span class="path">App/Sources/Views/TerminalTabBar.swift</span><br>目标标签高亮态（与审批卡同色）</li>
+          <li><span class="path">App/Sources/Models/ConversationModel.swift</span><br>待决策队列（多条审批排队，不互相覆盖）</li>
+        </ul>
+        <div class="out-of-scope"><b>不做：</b>不改 ACP 应答语义与 optionId 选择逻辑；不合并「拒绝 / 取消」为一个 ACP 响应；不新增自动批准策略。</div>
+      </div>
+    </div>
+    <div class="accept">
+      <h4>验收标准</h4>
+      <ul>
+        <li>对话流滚动到任意位置时，审批卡始终完整可见；卡片 + 输入框在 960×600 窗口下同时可见且不重叠。</li>
+        <li>审批卡内 Return 与 Esc 的行为固定：Esc = 取消本轮，Return = 当前主按钮；高风险时 Return 不指向「允许 agent 直接执行」。</li>
+        <li>「拒绝」不再占用 ⌘R；⌘R 在任何上下文里只表示「重启 shell」。</li>
+        <li>点击审批卡目标行，活跃终端标签与面板同步切换；目标标签在视觉上与卡片一一对应。</li>
+        <li>卡片上的信息（命令、目标、目录、风险、影响）在不滚动的情况下全部可见，最小字号不低于 12pt。</li>
+        <li>连续到达两条审批请求时，界面显示队列数（如「还有 1 条待处理」），不覆盖当前卡。</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- change 3 -->
+  <div class="change">
+    <div class="change-head">
+      <div class="change-idx">3</div>
+      <div>
+        <h3>配置界面：首启说清边界，设置改回即时生效</h3>
+        <div class="goal">目标：首启可知情、可退出；设置像 macOS 设置（分页 + 即时生效），而不是一张要按保存的表单。</div>
+      </div>
+    </div>
+    <div class="change-grid">
+      <div>
+        <h4>交互说明</h4>
+        <ol class="steps">
+          <li><b>首启可退出</b>：引导增加「稍后设置」按钮（与「先进入演示模式」并列），并在关窗后保留一个侧栏顶部可点的「完成设置」入口，状态点由黄改为中性。</li>
+          <li><b>首启讲清三件事</b>：一段说明写清「agent 会在哪个目录读写（默认 <span class="path">~/CogniTerm</span>，可改）」「命令执行前一定经过审批卡」「Key 只存本机 Keychain」。工作区那一行带「更改…」，首启即可改，而不是事后去侧栏找。</li>
+          <li><b>设置分页</b>：改为系统设置式窗口（可缩放，最小约 560×420），顶部三页——「通用」（Key、启动行为）、「模型」（默认模型、自定义端点）、「安全」（审批模式、沙箱、遥测）。端点的编辑从 sheet 改为页内展开，减少一层嵌套。</li>
+          <li><b>即时生效</b>：去掉底部「保存设置」；字段改动即写入。需要重启 sidecar 才生效的项（沙箱、遥测、默认模型）在控件旁标「重连后生效」，并提供就地「立即重连」按钮，把「保存」和「生效」合成一个动作。</li>
+          <li><b>待生效可见</b>：修改沙箱/遥测后，页脚显示一条状态「有 2 项改动将在重连后生效 · 立即重连」，离开页面也不丢失；不再需要用户记住哪项要重连。</li>
+          <li><b>Key 的提交语义统一</b>：「存入 Keychain」保留为显式动作（凭据写入不该隐式发生），但结果用行内状态（已保存 / 保存失败 + 原因）表达，不再与其它字段共用一个「保存」。</li>
+        </ol>
+      </div>
+      <div>
+        <h4>涉及视图</h4>
+        <ul class="files">
+          <li><span class="path">App/Sources/Views/OnboardingView.swift</span><br>可退出、工作区说明与入口</li>
+          <li><span class="path">App/Sources/Views/SettingsView.swift</span><br>拆分为三页、即时写入、待生效状态条</li>
+          <li><span class="path">App/Sources/CogniTermApp.swift</span><br>Settings scene 尺寸与分页容器</li>
+          <li><span class="path">App/Sources/Views/ModelEndpointSettingsView.swift</span><br>端点编辑从 sheet 改为页内</li>
+        </ul>
+        <div class="out-of-scope"><b>不做：</b>不改 SwiftData 模型与设置项本身；不新增外观/主题设置（终端主题属于第二阶段）。</div>
+      </div>
+    </div>
+    <div class="accept">
+      <h4>验收标准</h4>
+      <ul>
+        <li>首启不填 Key 也能进入主界面并使用演示模式；「稍后设置」可关闭引导，且下次启动不再强制弹出（侧栏保留「完成设置」入口）。</li>
+        <li>首启页面出现工作区路径，并可当场更改；更改后 agent 的工作区与审批卡边界一致。</li>
+        <li>设置窗口可缩放（最小 560×420），三页切换有键盘快捷键（⌘1/⌘2/⌘3）；任何窗口尺寸下不需要横向滚动。</li>
+        <li>修改审批模式、模型、沙箱后无需点「保存」；关闭再打开设置，值与持久化结果一致。</li>
+        <li>需要重连的改动有可见的「重连后生效」标记与就地重连按钮；未重连时状态条持续可见。</li>
+        <li>设置里不存在任何「保存」按钮（Key 的显式写入除外，且其按钮文案明确为写入 Keychain）。</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 4 ============ -->
+<section id="wireframe">
+  <div class="sec-head"><span class="sec-num">04</span><h2>线框：命令审批（重绘）</h2></div>
+  <p class="sub">
+    以下为按改动 1 + 2 重绘的主窗口示意，不是截图拼接。场景：本地会话 <code>zsh · ~/CogniTerm</code>，agent 请求执行一条中风险命令。
+    线框中的编号与下方标注一一对应。
+  </p>
+
+  <div class="wf-frame" role="img" aria-label="CogniTerm 主窗口线框：工具栏、侧栏、对话流、固定审批卡、输入框与终端面板">
+    <!-- titlebar -->
+    <div class="wf-titlebar">
+      <div class="lights"><i></i><i></i><i></i></div>
+      <span class="badge">1</span>
+      <div class="wf-tt">
+        <b>CogniTerm</b>
+        <span>~/CogniTerm · DeepSeek-V41-Flash</span>
+      </div>
+      <div class="wf-tools">
+        <span class="tb-btn" title="搜索历史（⌘F）">搜索历史</span>
+        <span class="tb-btn primary" title="新建会话（⌘N）">＋ 新会话</span>
+        <span class="tb-btn" title="显示/隐藏终端（⌘J）">终端 ⌘J</span>
+        <span class="tb-btn" title="更多">···</span>
+      </div>
+    </div>
+
+    <div class="wf-body">
+      <!-- sidebar -->
+      <div class="wf-side">
+        <div class="side-workspace">
+          <span class="badge">3</span>
+          <span class="nm">~/CogniTerm</span>
+          <span class="cv">⌄</span>
+        </div>
+        <div class="side-sec">
+          <div class="lbl">当前会话</div>
+          <div class="srow sel">
+            <span class="badge">2</span>
+            <span class="dot"></span>
+            <span class="t"><b>切换会话能不能不用鼠标？</b><span>5 条记录 · 上下文 4%</span></span>
+          </div>
+        </div>
+        <div class="side-sec">
+          <div class="lbl">最近</div>
+          <div class="srow">
+            <span class="t"><b>清理构建产物</b><span>3 条消息</span></span>
+            <span class="when">16 小时前</span>
+          </div>
+          <div class="srow">
+            <span class="t"><b>看下 SSH 目录</b><span>7 条消息</span></span>
+            <span class="when">20 小时前</span>
+          </div>
+          <div class="srow">
+            <span class="t"><b>审批规则怎么加</b><span>4 条消息</span></span>
+            <span class="when">昨天</span>
+          </div>
+          <div class="srow">
+            <span class="t"><b>终端字号太小</b><span>2 条消息</span></span>
+            <span class="when">11-30</span>
+          </div>
+          <div class="srow">
+            <span class="t"><b>模型切到 Pro</b><span>6 条消息</span></span>
+            <span class="when">11-28</span>
+          </div>
+        </div>
+        <div class="side-more">查看全部 12 条…</div>
+        <div class="side-foot">
+          <span class="dot" style="background:#2fa36b"></span>
+          <span>已连接</span>
+          <span class="grow">Flash · 严格</span>
+          <span title="设置（⌘,）">设置</span>
+        </div>
+      </div>
+
+      <!-- main -->
+      <div class="wf-main">
+        <div class="wf-transcript">
+          <div class="msg-user">清一下构建产物</div>
+          <div class="msg-ai">
+            <div class="h">先看一下目录里有什么，再决定删哪些。</div>
+            <div class="line">我只会在工作区内删除已生成的构建目录。</div>
+          </div>
+          <div class="tool-line">
+            <span>glob</span><span>·</span><span>.build/**</span><span class="ok">已完成</span>
+          </div>
+          <div class="msg-ai">
+            <div class="line">找到 3 个可删目录（约 240 MB），都在工作区内。下面这条命令会先删除再重编。</div>
+          </div>
+        </div>
+
+        <!-- pinned approval -->
+        <div class="wf-approval">
+          <div class="ap-top">
+            <span class="badge">4</span>
+            <span class="ttl">agent 请求在终端执行命令</span>
+            <span class="risk">风险 中 · 会改写工作区文件</span>
+          </div>
+          <div class="ap-code">rm -rf .build/ &amp;&amp; swift build -c release</div>
+          <div class="ap-meta">
+            <span><span class="badge">5</span><b><span class="anchor"></span>终端：本地 · zsh · ~/CogniTerm</b></span>
+            <span>工具：run_in_terminal</span>
+            <span>等待：12s</span>
+          </div>
+          <div class="ap-why">风险原因：含删除操作；目标路径在工作区内。允许后命令注入该终端执行，输出自动回给 agent。</div>
+          <div class="ap-actions">
+            <span class="badge">6</span>
+            <span class="btn ghost">取消本轮</span>
+            <span class="spacer"></span>
+            <span class="btn danger">拒绝<span class="kbd">Esc</span></span>
+            <span class="btn">在终端运行</span>
+            <span class="btn prom">允许执行<span class="kbd" style="color:rgba(255,255,255,.8)">Return</span></span>
+          </div>
+        </div>
+
+        <!-- composer -->
+        <div class="wf-composer">
+          <div class="composer-box">
+            <div class="ph">给 dsh 发指令，⌘↵ 发送</div>
+            <div class="composer-row">
+              <span class="right"><span class="send">↑</span></span>
+            </div>
+          </div>
+        </div>
+
+        <!-- terminal -->
+        <div class="wf-term">
+          <div class="term-tabs">
+            <span class="tab on" style="box-shadow: inset 0 2px 0 #c98a1e"><span class="d"></span>本地</span>
+            <span class="tab"><span class="d"></span>dev@build-01</span>
+            <span class="tab" style="margin-left:auto">＋</span>
+          </div>
+          <div class="term-tool">
+            <span class="cmd">zsh · ~/CogniTerm</span>
+            <span class="grow"></span>
+            <span class="ico">查找</span>
+            <span class="ico">引用选区</span>
+            <span class="ico">同步目录</span>
+            <span class="ico">···</span>
+          </div>
+          <div class="term-body">
+            <div><span class="p">Admin@MacBook-Pro CogniTerm %</span> ls -a</div>
+            <div>.build/   .git/   App/   Packages/   README.md</div>
+            <div>Admin@MacBook-Pro CogniTerm % <span style="background:#e9e9e4">▌</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="ann">
+    <div><b><span class="badge">1</span>工具栏</b>：标题 + 副标题（工作区 · 模型）说明「我在哪、用的谁」；右侧四个入口覆盖主流程，全部带快捷键。</div>
+    <div><b><span class="badge">2</span>侧栏原生行</b>：选中态、hover、↑↓ 遍历、Return 打开；分组标题与底栏状态固定不滚动。</div>
+    <div><b><span class="badge">3</span>工作区</b>：一级可见、一级可改；它是 agent 的读写边界，也是审批卡里那条「工作目录」的来源。</div>
+    <div><b><span class="badge">4</span>固定待决策区</b>：位于对话流与输入框之间，不随消息滚动；对话流让出高度而不是把它盖住。</div>
+    <div><b><span class="badge">5</span>目标锚点</b>：卡片目标行的标记与下方终端标签的下沿使用同一强调色；点击目标行即切到该标签，可当场核对。</div>
+    <div><b><span class="badge">6</span>一次决策</b>：主决策只有「拒绝 / 允许执行」；「取消本轮」降为文字动作；「在终端运行」只在需要时出现。</div>
+    <div><b>终端工具条</b>：从 11 个图标收敛为 4 个（查找、引用选区、同步目录、更多），其余动作回到「终端」菜单与右键菜单。</div>
+    <div><b>风险表达</b>：等级徽章只表达严重度，按钮强调色只表达主操作——两者不再共用橙色。</div>
+  </div>
+
+  <h3>4.1 卡片状态变体</h3>
+  <div class="states">
+    <div class="state-card">
+      <div class="cap">状态 A</div>
+      <h5>低 / 中风险</h5>
+      <div class="mini-actions">
+        <span class="btn danger">拒绝 Esc</span>
+        <span class="btn">在终端运行</span>
+        <span class="btn prom">允许执行 Return</span>
+      </div>
+      <p>默认动作 = 允许。风险原因只显示一行，命令与目标仍在同一视线内。</p>
+    </div>
+    <div class="state-card">
+      <div class="cap">状态 B</div>
+      <h5>高风险（删除 / 工作区外 / 提权）</h5>
+      <div class="mini-actions">
+        <span class="btn danger">拒绝 Esc</span>
+        <span class="btn">允许执行…</span>
+        <span class="btn prom">在终端运行 Return</span>
+      </div>
+      <p>默认动作改为「在终端运行」；「允许执行」需点成「确认允许」再点一次。安全动作成为最省力的动作。</p>
+    </div>
+    <div class="state-card">
+      <div class="cap">状态 C</div>
+      <h5>已批准 · 终端执行中</h5>
+      <div class="mini-actions">
+        <span class="btn" style="border-color:#cbe5d6;background:#e9f5ee;color:#1c6b3c">已注入终端 · 正在执行</span>
+        <span class="btn ghost">立即回喂</span>
+        <span class="btn ghost">跳过</span>
+      </div>
+      <p>卡片收成一条状态行，焦点交还终端；输出收敛后由终端浮层给出 3 秒确认，对话流只留一条结果。</p>
+    </div>
+  </div>
+
+  <h3>4.2 审批流程四步</h3>
+  <div class="flow">
+    <div class="step">
+      <h5>1 · 请求到达</h5>
+      <p>卡片出现在固定槽位，窗口 bounce 一次并取得焦点；侧栏「当前会话」行出现待处理标记。</p>
+    </div>
+    <div class="arrow">→</div>
+    <div class="step">
+      <h5>2 · 判断</h5>
+      <p>命令、目标终端、目录、风险等级同屏；点击目标行可切到对应终端核对现场。</p>
+    </div>
+    <div class="arrow">→</div>
+    <div class="step">
+      <h5>3 · 执行</h5>
+      <p>允许后注入活跃 PTY，终端标签与卡片同色高亮，运行条提供「立即回喂 / 跳过」。</p>
+    </div>
+    <div class="arrow">→</div>
+    <div class="step">
+      <h5>4 · 回喂</h5>
+      <p>输出收敛后回喂 agent，卡片收起；对话流保留一条可展开的结果，而不是一串灰色系统行。</p>
+    </div>
+  </div>
+
+  <div class="note">
+    <b>线框中的取舍：</b>没有给审批卡加「展开详情」二级页——判断所需的信息必须一次看全；也没有把审批做成浮动面板或通知——它会遮住用户正在核对的终端。唯一新增的全局动作是「bounce 一次」，因为它解决的是「请求可能被完全错过」这个 P0，而不是装饰。
+  </div>
+</section>
+
+<!-- ============ 5 ============ -->
+<section id="backlog">
+  <div class="sec-head"><span class="sec-num">05</span><h2>不在本期，及理由</h2></div>
+  <p class="sub">下面几项在走查里是真实问题，但要么依赖本期先铺路，要么属于需要单独拍板的设计决策，列出来避免被当成遗漏。</p>
+  <div class="backlog">
+    <div><b>5.1 终端面板瘦身</b>工具条 11 图标 + 宠物 → 4 个图标 + 溢出菜单，chrome 56pt → 40pt。依赖改动 1 先把菜单补齐，否则动作会真的消失。</div>
+    <div><b>5.2 统一状态与错误条</b>把 <code>appendSystem</code> 的错误升级为对话区顶部 inline banner + 恢复动作。依赖改动 1 的工具栏位置，避免出现两条并列的状态区。</div>
+    <div><b>5.3 重放视图信息层级</b>计划区状态/标题换位、英文协议值本地化、增加按轮次分组。独立于主流程，可与 5.2 合并成「可读性」一批。</div>
+    <div><b>5.4 多窗口（真正的）</b>每个窗口一套 sidecar 会话与审批队列。这是架构改动，不是设计改动；本期先用单窗口消除风险。</div>
+    <div><b>5.5 终端外观设置</b>字体、字号档位、主题、光标样式。docs 里已有决策记录，需要单独评审范围。</div>
+    <div><b>5.6 侧栏图标语义</b>状态点改为「圆点 + 文字」成对出现，去掉黄色误用；属于改动 1 的收尾打磨，可随实现顺手做。</div>
+  </div>
+</section>
+
+<footer>
+  审计基于 0.2.2（main @ 774224d）的界面实现；所有引用均指向仓库内文件与行号，未对代码做任何修改。
+  线框为按本方案重绘的界面示意，不代表当前实现。
+</footer>
+
+</div>
+</body>
+</html>
