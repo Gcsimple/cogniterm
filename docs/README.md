@@ -12,7 +12,8 @@
 
 | 文档 | 内容 | 适用读者 |
 |---|---|---|
-| [releasing.md](releasing.md) | 维护者发布清单：版本、构建、签名、zip 与 `.sha256`、发布后验收 | 维护者 |
+| [releasing.md](releasing.md) | 维护者发布清单：版本、构建、签名、zip / DMG 与 `.sha256`、发布后验收 | 维护者 |
+| [release-notes-v0.3.0.md](release-notes-v0.3.0.md) | v0.3.0 用户向发布说明：新特性、变更、安装与已知限制 | 所有人 |
 | [troubleshooting.md](troubleshooting.md) | 按现象排查：安装与 Gatekeeper、Xcode 版本、模型端点、SSH、权限与审批 | 所有人 |
 | [faq.md](faq.md) | 常见问题：支持范围、数据去哪、审批与沙箱语义、模型端点、会话行为 | 所有人 |
 
